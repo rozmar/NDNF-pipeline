@@ -60,7 +60,7 @@ def ingest_experimenters(dj):
         try:
             lab.Person().insert1(experimenternow)
         except dj.errors.DuplicateError:
-            print('duplicate. experimenter: ',experimenternow['user_name'], ' already exists')
+            pass
 
 def ingest_rigs(dj):
     metadata_path = dj.config['path.metadata']
@@ -83,12 +83,12 @@ def ingest_rigs(dj):
         try:
             lab.Rig.insert1(rignow)
         except dj.errors.DuplicateError:
-            print('duplicate. rig: ',rignow['rig'], ' already exists')
+            pass
     for rignow in rigstatedata:
         try:
             lab.Rig.RigState().insert1(rignow)
         except dj.errors.DuplicateError:
-            print('duplicate rigstate: ',rignow['rig'], ' already exists')
+            pass
 
 
 def ingest_viruses(dj):
@@ -121,11 +121,11 @@ def ingest_viruses(dj):
         try:
             lab.Serotype().insert1(serotypenow)
         except dj.errors.DuplicateError:
-            print('duplicate serotype: ',serotypenow['serotype'], ' already exists')
+            pass
         try:
             lab.Virus().insert1(virusnow)
         except dj.errors.DuplicateError:
-            print('duplicate virus: ',virusnow['virus_name'], ' already exists')
+            pass
     #%% add solutions and virus aliquots
     df_virus_solutions = pd.read_csv(metadata_path+'NDNF viruses plasmids_Solutions.csv')
     solutiondata = list()
@@ -155,12 +155,12 @@ def ingest_viruses(dj):
         try:
             lab.Solution().insert1(solutionnow)
         except dj.errors.DuplicateError:
-            print('duplicate solution: ',solutionnow['solution_id'], ' already exists')
+            pass
     for solutioncomponentnow in solutioncomponentdata:
         try:
             lab.Solution.SolutionComponent().insert1(solutioncomponentnow)
         except dj.errors.DuplicateError:
-            print('duplicate solution component for solution: ',solutioncomponentnow['solution_id'], ' already exists')
+            pass
 
     #%% add virus aliquots
     df_virus_aliquots = pd.read_csv(metadata_path+'NDNF viruses plasmids_Virus aliquots.csv')
@@ -186,7 +186,7 @@ def ingest_viruses(dj):
         try:
             lab.VirusAliquot().insert1(virusaliquotnow)
         except dj.errors.DuplicateError:
-            print('duplicate virus aliquot: ',virusaliquotnow['virus_aliquot_id'], ' already exists')
+            pass
 
     #%%% add virus mixtures
     df_virus_mixtures = pd.read_csv(metadata_path+'NDNF viruses plasmids_Virus mixtures.csv')
@@ -217,12 +217,12 @@ def ingest_viruses(dj):
         try:
             lab.VirusMixture().insert1(virusmixturenow)
         except dj.errors.DuplicateError:
-            print('duplicate virus mixture: ',virusmixturenow['virus_mixture_id'], ' already exists')
+            pass
     for virusmixturepartnow in virusmixturepartdata:
         try:
             lab.VirusMixture.VirusMixturePart().insert1(virusmixturepartnow)
         except dj.errors.DuplicateError:
-            print('duplicate virus mixture part for mixture: ',virusmixturepartnow['virus_mixture_id'], ' already exists')
+            pass
 
 def ingest_mouse_lines(dj):
     df_mouselines = pd.read_csv(dj.config['path.metadata']+'NDNF animals_Mouse lines.csv')
@@ -236,7 +236,7 @@ def ingest_mouse_lines(dj):
         try:
             lab.MouseLine().insert1(mouselinedata)
         except dj.errors.DuplicateError:
-            print('duplicate. mouse line :',mouseline['Mouse Line ID'], ' already exists')
+            pass
 #
 def ingest_surgeries(dj):
     print('adding surgeries and stuff')
@@ -244,17 +244,26 @@ def ingest_surgeries(dj):
     df_surgery = df_surgery[1:] # skip explanation row
     for item in df_surgery.iterrows():
         item = item[1]
-        if item['project'].lower() not in ['behavior','marker gene hunt']:
+        if pd.isna(item['project']):
+            print('ERROR: animal {} has no project in "NDNF procedures_Surgeries.csv" - '
+                  'skipping subject and its surgeries.'.format(item['Mouse ID']))
+            continue
+        if item['project'].strip().lower() not in ['behavior','marker gene hunt']:
             continue
         subjectdata = {
                 'subject_id': item['Mouse ID'],
                 'institutional_id': item['animal#'],
                 'institute_id': item['Institute'],
                 #'cage_number': item['cage#'],
-                'date_of_birth': item['DOB'],
+                'date_of_birth': item['DOB'] if not pd.isna(item['DOB']) else None,
                 'sex': item['sex'],
-                'user_name': item['experimenter'],
+                'user_name': item['experimenter'] if not pd.isna(item['experimenter']) else None,
                 }
+        missing_fields = [key for key, val in subjectdata.items() if key not in ('user_name', 'date_of_birth') and pd.isna(val)]
+        if missing_fields:
+            print('ERROR: animal {} is missing required field(s) {} in "NDNF procedures_Surgeries.csv" - '
+                  'skipping subject and its surgeries.'.format(item['Mouse ID'], missing_fields))
+            continue
         lineage_list = []
         genotypeidx = 1
         while 'genotype_'+str(genotypeidx) in item.keys():
@@ -269,7 +278,7 @@ def ingest_surgeries(dj):
         try:
             lab.Subject().insert1(subjectdata)
         except dj.errors.DuplicateError:
-            print('duplicate. animal :',item['animal#'], ' already exists')
+            pass
         for lineage in lineage_list:
             if len(lab.MouseLine() & {'mouse_line': lineage['mouse_line']}) == 0:
                 print('ERROR: mouse line "{}" (animal {}) is not registered in MouseLine - '
@@ -279,9 +288,16 @@ def ingest_surgeries(dj):
             try:
                 lab.Subject.Lineage().insert1(lineage)
             except dj.errors.DuplicateError:
-                print('duplicate lineage. animal :',item['animal#'], ' mouse line: ',lineage['mouse_line'], ' already exists')
+                pass
         surgeryidx = 1
         while 'surgery date ('+str(surgeryidx)+')' in item.keys() and item['surgery date ('+str(surgeryidx)+')'] and type(item['surgery date ('+str(surgeryidx)+')']) == str:
+            missing_fields = [field for field in ('surgery time', 'surgery length (min)')
+                              if pd.isna(item[field+' ('+str(surgeryidx)+')'])]
+            if missing_fields:
+                print('ERROR: animal {} surgery {} is missing {} in "NDNF procedures_Surgeries.csv" - '
+                      'skipping this surgery and its procedures.'.format(item['Mouse ID'], surgeryidx, missing_fields))
+                surgeryidx += 1
+                continue
             start_time = datetime.strptime(item['surgery date ('+str(surgeryidx)+')']+' '+item['surgery time ('+str(surgeryidx)+')'],'%Y/%m/%d %H:%M')
             end_time = start_time + timedelta(minutes = int(item['surgery length (min) ('+str(surgeryidx)+')']))
             surgerydata = {
@@ -298,7 +314,7 @@ def ingest_surgeries(dj):
             try:
                 lab.Surgery().insert1(surgerydata)
             except dj.errors.DuplicateError:
-                print('duplicate. surgery for animal ',item['Mouse ID'], ' already exists: ', start_time)
+                pass
             #checking craniotomies
             #%
 
@@ -317,7 +333,7 @@ def ingest_surgeries(dj):
                     try:
                         lab.Surgery.Craniotomy().insert1(craniotomydata)
                     except dj.errors.DuplicateError:
-                        print('duplicate cranio for animal ',item['Mouse ID'], ' already exists: ', cranioidx)
+                        pass
                 cranioidx += 1
             virusinjidx = 1
             while 'virus inj surgery id ('+str(virusinjidx)+')' in item.keys() and item['virus inj virus id ('+str(virusinjidx)+')'] and item['virus inj surgery id ('+str(virusinjidx)+')']:
@@ -389,11 +405,11 @@ def ingest_surgeries(dj):
                         try:
                             lab.CoordinateSystem().insert1(coordinatesystemdata)
                         except dj.errors.DuplicateError:
-                            print('duplicate coordinate system already exists: ', coordinatesystemdata) 
+                            pass
                         try:
                             lab.Coordinate().insert1(coordinatedata)
                         except dj.errors.DuplicateError:
-                            print('duplicate coordinate already exists: ', coordinatedata)
+                            pass
                         
 
                         virusinjdata = {
@@ -426,18 +442,18 @@ def ingest_surgeries(dj):
                             try:
                                 lab.CoordinateSystem().insert1(burrholecoordinatesystemdata)
                             except dj.errors.DuplicateError:
-                                print('duplicate coordinate system already exists: ', burrholecoordinatesystemdata)
+                                pass
                             try:
                                 lab.Coordinate().insert1(burrholecoordinatedata)
                             except dj.errors.DuplicateError:
-                                print('duplicate coordinate already exists: ', burrholecoordinatedata)
+                                pass
                             burrholedata.update(burrholecoordinatedata)
 
                             virusinjdata['burrhole_id'] = burrholeid
                             try:
                                 lab.Surgery.BurrHole().insert1(burrholedata)
                             except dj.errors.DuplicateError:
-                                print('duplicate burrhole for animal ',item['Mouse ID'], ' already exists: ', burrholeid)
+                                pass
 
 
                         else:
@@ -445,7 +461,7 @@ def ingest_surgeries(dj):
                         try:
                             lab.Surgery.VirusInjection().insert1(virusinjdata)
                         except dj.errors.DuplicateError:
-                            print('duplicate virus injection for animal ',item['Mouse ID'], ' already exists: ', injidx)
+                            pass
                         # let's add the virus itself. 
                         # if a virus mixture was used:
                         if len(lab.VirusMixture() & {'virus_mixture_id':virus_id})>0:
@@ -465,7 +481,7 @@ def ingest_surgeries(dj):
                                 try:
                                     lab.Surgery.VirusComponent().insert1(viruscomponentdata,ignore_extra_fields=True)
                                 except dj.errors.DuplicateError:
-                                    print('duplicate virus injection for animal ',item['Mouse ID'], ' already exists: ', injidx, ' for virus ', virusaliquotdict['virus_id'])
+                                    pass
 
 
 
@@ -482,7 +498,21 @@ def ingest_devices_and_calibrations(dj):
     lab.DeviceType.insert(lab.DeviceType.contents, skip_duplicates=True)
     metadata_path = dj.config['path.metadata']
     df_devices = pd.read_csv(metadata_path + 'NDNF experimenters_Devices.csv')
+    known_rigs = set(lab.Rig().fetch('rig'))
+    reported_missing_rigs = set()
+
+    def _rig_is_registered(rig, sheet):
+        if rig in known_rigs:
+            return True
+        if (rig, sheet) not in reported_missing_rigs:
+            print('ERROR: rig "{}" is used in "{}" but is not registered in "NDNF experimenters_Rigs.csv" - '
+                  'skipping its devices.'.format(rig, sheet))
+            reported_missing_rigs.add((rig, sheet))
+        return False
+
     for _, row in df_devices.iterrows():
+        if not _rig_is_registered(row['Rig ID'], 'NDNF experimenters_Devices.csv'):
+            continue
         device_dict = {
             'rig':         row['Rig ID'],
             'device':      row['Device name'],
@@ -500,6 +530,8 @@ def ingest_devices_and_calibrations(dj):
         
         rig = row['Rig ID']
         device = row['Device name']
+        if not _rig_is_registered(rig, 'NDNF experimenters_Calibration.csv'):
+            continue
         device_dictionary = {'rig': rig,
                             'device': device,
                             'device_type': 'load_cell',
@@ -705,7 +737,7 @@ def ingest_sensor_placements(dj):
         try:
             environment.EnvSensor.EnvSensorPlacement().insert1(placementdata)
         except dj.errors.DuplicateError:
-            print(f'duplicate placement for sensor {sensor_id} on {placement_date}, already exists')
+            pass
 
 
 def ingest_sensor_recordings(dj):
