@@ -154,6 +154,9 @@ class TrialSaturationTimes(dj.Computed):
         params = (SaturationDetectionParams & key).fetch1()
 
         force_trace_time = (experiment.TrialForceTrace & key).fetch1('force_trace_time')
+        if len(force_trace_time) < 2:
+            self.insert1({**key, 'n_saturation_epochs': 0})
+            return
         sample_interval  = float(np.median(np.diff(force_trace_time)))
 
         smooth_window = max(1, int(params['smooth_window_time'] / sample_interval))
@@ -230,8 +233,8 @@ class TrialTouchTimes(dj.Computed):
         params = (TouchDetectionParams & key).fetch1()
 
         force_trace_time = (experiment.TrialForceTrace & key).fetch1('force_trace_time')
-        if len(force_trace_time) == 0:
-            print('empty trial')
+        if len(force_trace_time) < 2:
+            self.insert1({**key, 'n_touch_epochs': 0})
             return
         sample_interval = float(np.median(np.diff(force_trace_time)))
 
@@ -252,7 +255,8 @@ class TrialTouchTimes(dj.Computed):
         force_magnitude_smooth = np.sqrt(sum(smoothed[ax][:n_smooth] ** 2 for ax in smoothed))
 
         force_magnitude_smooth_sd = pd.Series(force_magnitude_smooth).rolling(window=sd_window).std()
-        contact_times = (force_magnitude_smooth_sd > params['sd_threshold']).fillna(False).values
+        # copy: pandas copy-on-write returns read-only arrays, and contact_times is modified in place below
+        contact_times = (force_magnitude_smooth_sd > params['sd_threshold']).fillna(False).to_numpy(copy=True)
 
         # High force magnitude is always touch, regardless of SD
         contact_times |= (force_magnitude_smooth > params['force_threshold'])
@@ -353,8 +357,11 @@ class BlockTiming(dj.Computed):
 
     @property
     def key_source(self):
-        return (experiment.Block * TouchDetectionParams * SaturationDetectionParams
-                & (TrialTiming * experiment.BehaviorTrial))
+        # only blocks whose first trial has a touch (TrialTiming entry)
+        first_trial = experiment.Block.aggr(experiment.BehaviorTrial, first_trial='min(trial)')
+        # proj(): both param tables share secondary attribute names (force_threshold, etc.)
+        return (experiment.Block.proj() * TouchDetectionParams.proj() * SaturationDetectionParams.proj()
+                & (TrialTiming * experiment.BehaviorTrial * first_trial & 'trial = first_trial'))
 
     def make(self, key):
         first_trial = int((experiment.BehaviorTrial & key).fetch('trial').min())

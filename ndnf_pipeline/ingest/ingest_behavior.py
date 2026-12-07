@@ -9,6 +9,7 @@ import json
 from PIL import Image
 from zoneinfo import ZoneInfo
 from ..analysis_log import log_execution
+from .recover_software_events import RECOVERED_SOFTWARE_EVENTS
 #%%
 # per rig: camera name in the rig config -> device name in lab.Device (same physical camera)
 _CAMERA_ALIASES = {'Behavior_0': {'MainCamera': 'FrontCamera', 'SecondCamera': 'SideCamera'}}
@@ -358,7 +359,6 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 session_dict = (experiment.Session()&{'subject_id':subject_id,'session_date':session_date,'session_time':session_time}  ).fetch1()
             matching_trials = experiment.SessionTrial()&session_dict
             if len(matching_trials)>0 and not dry_run:
-                print('trials already ingested for session {}, skipping'.format(session_dict))
                 continue
             #if _is_habituation_training_type(session_row.get('training_type')):
                 #print('session {} is a habituation session, skipping trial ingestion'.format(session_dict))
@@ -406,6 +406,9 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 if 'behavior' not in os.listdir(session_dir):
                     print('no behavior folder found for session {}, skipping'.format(session_dict))
                     continue
+                if not os.path.isdir(os.path.join(session_dir,'behavior/SoftwareEvents/')):
+                    print('no SoftwareEvents folder found in {}, skipping'.format(session_dir))
+                    continue
                 try:
                     with open(os.path.join(session_dir,'other/Config/tasklogic_output.json'),'r') as f:
                         tasklogic_dict = json.load(f)
@@ -421,9 +424,15 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                     with open(os.path.join(session_dir,'behavior/Logs/rig_input.json'),'r') as f:
                         rig_output_dict = json.load(f)
 
+                # events rebuilt by recover_software_events for logs that were not flushed to disk
+                softwareevents_dir = os.path.join(session_dir, 'behavior', RECOVERED_SOFTWARE_EVENTS)
+                if os.path.isdir(softwareevents_dir):
+                    print('using recovered software events for {}'.format(session_dir))
+                else:
+                    softwareevents_dir = os.path.join(session_dir,'behavior/SoftwareEvents/')
                 data_dict = {}
-                for file in os.listdir(os.path.join(session_dir,'behavior/SoftwareEvents/')):
-                    softwareevents_path = os.path.join(session_dir,'behavior/SoftwareEvents/',file)
+                for file in os.listdir(softwareevents_dir):
+                    softwareevents_path = os.path.join(softwareevents_dir,file)
                     with open(softwareevents_path) as f:
                         list_now = []
                         for line_number, line in enumerate(f, start=1):
@@ -482,6 +491,14 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                         print(data_dict.keys())
                         continue    
                     reward_string = 'IsValidRewardOutcome'
+                if data_version in ('v2', 'v3') and data_dict.get('Trial') and not data_dict[reward_string]:
+                    # the rig software did not shut down cleanly, so only full 4 KB blocks of the event
+                    # logs reached the disk: rewards, threshold crossings, blocks and load cell baselines
+                    # are all missing, and every trial would be ingested as a miss
+                    print('{} trials but no {} events in {} (event logs were probably not flushed to disk; '
+                          'see recover_software_events.write_recovered_software_events), skipping'.format(
+                        len(data_dict['Trial']), reward_string, session_dir))
+                    continue
                 if data_version == 'v1':
                     hit =np.asarray([a['data']['HarvestAction']['action'] for a in data_dict['TrialOutcome']])=='Left'
                 elif data_version == 'v2':
