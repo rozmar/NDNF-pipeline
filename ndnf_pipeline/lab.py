@@ -101,6 +101,17 @@ class WaterRestriction(dj.Manual):
 
 
 @schema
+class WaterRestrictionEnd(dj.Manual):
+    # Inserted once a WR epoch is over (the end date is not known when the epoch
+    # starts). Epochs still running today: lab.WaterRestriction - lab.WaterRestrictionEnd
+    definition = """
+    -> WaterRestriction
+    ---
+    wr_end_date          : date          # last day of this water restriction epoch
+    """
+
+
+@schema
 class VirusSource(dj.Lookup):
     definition = """
     virus_source   : varchar(60)

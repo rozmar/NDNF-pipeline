@@ -535,47 +535,95 @@ def ingest_devices_and_calibrations(dj):
         else:
             print('Unknown device type for calibration ingestion: ', device)
 
+# Surgery-sheet columns describing water restriction epochs, e.g.
+# 'water restriction start date (2)', 'water restriction start weight (2)',
+# 'water restriction end date (2)'. The number in parentheses is the epoch.
+_WR_COLUMN_RE = re.compile(r'^\s*water restriction (start date|start weight|end date)\s*\((\d+)\)\s*$',
+                           re.IGNORECASE)
+
+
+def _wr_epoch_columns(columns):
+    """Map epoch number -> {'start date': col, 'start weight': col, 'end date': col} from the surgery sheet header."""
+    epochs = {}
+    for col in columns:
+        match = _WR_COLUMN_RE.match(str(col))
+        if match:
+            epochs.setdefault(int(match.group(2)), {})[match.group(1).lower()] = col
+    return dict(sorted(epochs.items()))
+
+
+def _parse_wr_date(value):
+    """Parse a 'year/month/day' spreadsheet cell; None if blank or unparseable."""
+    if pd.isna(value) or str(value).strip() in ('', '-'):
+        return None
+    try:
+        return datetime.strptime(str(value).strip(), '%Y/%m/%d').date()
+    except ValueError:
+        return None
+
+
 def ingest_water_restriction(dj):
     print('adding water restriction info')
     metadata_path = dj.config['path.metadata']
     df_surgery = pd.read_csv(metadata_path + 'NDNF procedures_Surgeries.csv')
     df_surgery = df_surgery[1:]  # skip explanation row
+    epoch_columns = _wr_epoch_columns(df_surgery.columns)
 
-    # --- WaterRestriction master entries from surgery sheet ---
+    # --- WaterRestriction master + WaterRestrictionEnd, one entry per epoch ---
     for _, item in df_surgery.iterrows():
-        start_date_val = item.get('water restriction start date (1)')
-        start_weight_val = item.get('water restriction start weight (1)')
-        if pd.isna(start_date_val) or pd.isna(start_weight_val):
+        subject_id = item['Mouse ID']
+        if not isinstance(subject_id, str):
             continue
-        if not isinstance(start_date_val, str) or not isinstance(start_weight_val, (int, float, str)):
-            continue
-        try:
-            wr_start_date = datetime.strptime(str(start_date_val).strip(), '%Y/%m/%d').date()
-        except ValueError:
-            print(f"Skipping invalid WR start date for {item['Mouse ID']}: {start_date_val}")
-            continue
-        wr_dict = {
-            'subject_id':            item['Mouse ID'],
-            'water_restriction_id':  item['Mouse ID'],
-            'wr_start_date':         wr_start_date,
-            'wr_start_weight':       float(start_weight_val),
-        }
-        try:
-            lab.WaterRestriction().insert1(wr_dict)
-        except dj.errors.DuplicateError:
-            pass
+        for epoch, cols in epoch_columns.items():
+            if 'start date' not in cols or 'start weight' not in cols:
+                continue
+            start_date_val = item.get(cols['start date'])
+            if pd.isna(start_date_val) or str(start_date_val).strip() in ('', '-'):
+                continue
+            wr_start_date = _parse_wr_date(start_date_val)
+            if wr_start_date is None:
+                print(f"Skipping invalid WR start date for {subject_id} epoch {epoch}: {start_date_val}")
+                continue
+            wr_start_weight = _to_float_or_none(item.get(cols['start weight']))
+            if wr_start_weight is None:
+                print(f"Skipping WR epoch {epoch} for {subject_id}: no start weight")
+                continue
+            wr_key = {'subject_id': subject_id, 'water_restriction_id': f'WR{epoch:02d}'}
+            try:
+                lab.WaterRestriction().insert1({**wr_key,
+                                                'wr_start_date': wr_start_date,
+                                                'wr_start_weight': wr_start_weight})
+            except dj.errors.DuplicateError:
+                pass
+
+            end_date_val = item.get(cols['end date']) if 'end date' in cols else None
+            wr_end_date = _parse_wr_date(end_date_val)
+            if wr_end_date is None:
+                if not (end_date_val is None or pd.isna(end_date_val) or str(end_date_val).strip() in ('', '-')):
+                    print(f"Skipping invalid WR end date for {subject_id} epoch {epoch}: {end_date_val}")
+                continue  # epoch still active
+            if wr_end_date < wr_start_date:
+                print(f"WR end date before start date for {subject_id} epoch {epoch}, skipping end date")
+                continue
+            try:
+                lab.WaterRestrictionEnd().insert1({**wr_key, 'wr_end_date': wr_end_date})
+            except dj.errors.DuplicateError:
+                pass
+
+    # epochs per subject, to assign each log row to the epoch it falls in
+    wr_start = lab.WaterRestriction().fetch('subject_id', 'water_restriction_id', 'wr_start_date', as_dict=True)
+    wr_end = {(r['subject_id'], r['water_restriction_id']): r['wr_end_date']
+              for r in lab.WaterRestrictionEnd().fetch(as_dict=True)}
+    epochs_by_subject = {}
+    for r in wr_start:
+        epochs_by_subject.setdefault(r['subject_id'], []).append(
+            (r['wr_start_date'], wr_end.get((r['subject_id'], r['water_restriction_id'])), r['water_restriction_id']))
 
     # --- WaterRestrictionLog part table from dedicated CSV ---
     df_wr = pd.read_csv(metadata_path + 'NDNF procedures_Water Restriction.csv')
     for _, row in df_wr.iterrows():
-        subject_id     =      water_restriction_id = row['Mouse ID']
+        subject_id = row['Mouse ID']
         if not isinstance(subject_id, str):
-            continue
-
-        # skip if the master entry doesn't exist
-        if len(lab.WaterRestriction() & {'subject_id': subject_id,
-                                         'water_restriction_id': water_restriction_id}) == 0:
-            print(f'No WaterRestriction entry for {subject_id} / {water_restriction_id}, skipping log row')
             continue
 
         try:
@@ -583,6 +631,16 @@ def ingest_water_restriction(dj):
         except ValueError:
             print(f"Skipping invalid timestamp for {subject_id}: {row['Timestamp']}")
             continue
+
+        # the epoch this log row belongs to: started on/before the log date and
+        # not yet ended (end date inclusive); latest start wins if they overlap
+        log_date = log_datetime.date()
+        matching = [(start, wr_id) for start, end, wr_id in epochs_by_subject.get(subject_id, [])
+                    if start <= log_date and (end is None or log_date <= end)]
+        if not matching:
+            print(f'No WaterRestriction epoch for {subject_id} on {log_date}, skipping log row')
+            continue
+        water_restriction_id = max(matching)[1]
 
         experimenter = row['Experimenter']
         log_dict = {
