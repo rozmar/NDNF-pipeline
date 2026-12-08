@@ -339,6 +339,17 @@ class Device(dj.Lookup):
         calibration_dict         : longblob
         """
 
+    class DeviceInstallation(dj.Part):
+        # every row of the Devices sheet: when this device was (re)installed on the rig,
+        # e.g. a water valve swapped for a new one under the same device name
+        definition = """
+        -> master
+        installation_date        : date
+        ---
+        removal_date = null      : date
+        installation_notes = ''  : varchar(256)
+        """
+
 @schema
 class SubjectDeath(dj.Manual):
     definition = """
