@@ -1,9 +1,9 @@
-"""Plots for the Water Status / Water Plan GUI tabs (see ndnf_pipeline.water_restriction_model)."""
+"""Plots for the Water Status / Water Plan GUI tabs (see ndnf_pipeline.utils.water_restriction_model)."""
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from ndnf_pipeline.water_restriction_model import MAX_HOURS_WITHOUT_WATER, MAX_WATER_ML, STATUS_COLORS, MODELS
+from ndnf_pipeline.utils.water_restriction_model import MAX_HOURS_WITHOUT_WATER, MAX_WATER_ML, STATUS_COLORS, MODELS
 
 
 def plot_hours_since_water(status, max_hours=MAX_HOURS_WITHOUT_WATER, highlight=None, now=None):

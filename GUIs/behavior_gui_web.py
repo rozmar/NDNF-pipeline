@@ -628,7 +628,7 @@ class WaterRestrictionTab:
     def reload(self, force=False):
         if self.app.lab is None:
             return
-        from ndnf_pipeline.water_restriction_model import load_measurements
+        from ndnf_pipeline.utils.water_restriction_model import load_measurements
         try:
             self.meas = load_measurements(self.app.lab)
         except Exception as exc:
@@ -639,7 +639,7 @@ class WaterRestrictionTab:
     def reload_mice(self):
         if self.meas is None:
             return
-        from ndnf_pipeline.water_restriction_model import active_epochs
+        from ndnf_pipeline.utils.water_restriction_model import active_epochs
         institute = None if self.institute_select.value == "All" else self.institute_select.value
         if self.ended_cb.value:
             ep = self.meas.drop_duplicates("epoch")
@@ -712,7 +712,7 @@ class WaterStatusTab:
             return
         if self.app.lab is None:
             return
-        from ndnf_pipeline.water_restriction_model import load_measurements, water_status
+        from ndnf_pipeline.utils.water_restriction_model import load_measurements, water_status
         from ndnf_pipeline.plot.water_plots import plot_hours_since_water
         subject_id, _ = self.app.get_selected_subject_session()
         institute = None if self.institute_select.value == "All" else self.institute_select.value
@@ -737,7 +737,7 @@ class WaterPlanTab:
     title = "Water Plan"
 
     def __init__(self, app):
-        from ndnf_pipeline.water_restriction_model import MODELS
+        from ndnf_pipeline.utils.water_restriction_model import MODELS
         self.app = app
         self.planner = None
         self._models = MODELS
@@ -795,7 +795,7 @@ class WaterPlanTab:
     def refit(self):
         if self.app.lab is None:
             return
-        from ndnf_pipeline.water_restriction_model import WaterPlanner
+        from ndnf_pipeline.utils.water_restriction_model import WaterPlanner
         self.app.status.object = "Loading water restriction data and fitting the models..."
         try:
             self.planner = WaterPlanner(self.app.lab)
@@ -829,7 +829,7 @@ class WaterPlanTab:
             return
         if self.planner is None:
             return
-        from ndnf_pipeline.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER
+        from ndnf_pipeline.utils.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER
         from ndnf_pipeline.plot.water_plots import plot_water_plan
         epochs = list(self.mouse_select.value)
         target, hours, days = self.target_input.value, self.hours_input.value, self.days_input.value
