@@ -315,6 +315,17 @@ def ingest_surgeries(dj):
                 lab.Surgery().insert1(surgerydata)
             except dj.errors.DuplicateError:
                 pass
+            if surgeryidx == 1:
+                # the sheet's (misspelled) 'weigth' column: weight at the time of the first procedure
+                surgery_weight = _to_float_or_none(item.get('weigth', item.get('weight')))
+                if surgery_weight is not None:
+                    weight_key = {'subject_id': item['Mouse ID'], 'surgery_id': 1}
+                    stored = (lab.Surgery.SurgeryWeight & weight_key).fetch('surgery_weight')
+                    if not len(stored):
+                        lab.Surgery.SurgeryWeight.insert1({**weight_key, 'surgery_weight': surgery_weight})
+                    elif round(float(stored[0]), 2) != round(surgery_weight, 2):
+                        print('updating surgery weight of {}: {} -> {}'.format(item['Mouse ID'], stored[0], surgery_weight))
+                        lab.Surgery.SurgeryWeight.update1({**weight_key, 'surgery_weight': surgery_weight})
             #checking craniotomies
             #%
 

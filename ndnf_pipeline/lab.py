@@ -263,6 +263,14 @@ class Surgery(dj.Manual):
     surgery_notes  = '' : varchar(512)
     """
 
+    class SurgeryWeight(dj.Part):
+        # weight of the animal at this surgery (the Surgeries sheet records it for the first procedure)
+        definition = """
+        -> master
+        ---
+        surgery_weight : Decimal(4,2)  # (g)
+        """
+
     
     class Craniotomy(dj.Part):
         definition = """
