@@ -21,7 +21,7 @@ import pandas as pd
 import statsmodels.formula.api as smf
 from scipy.optimize import brentq
 
-KEY = ['subject_id', 'water_restriction_id']
+KEY = ['subject_id', 'water_restriction_epoch_id']
 MAX_HOURS_WITHOUT_WATER = 48      # hard limit: no mouse may go longer than this without water
 WARN_HOURS = 12                   # 'DUE SOON' when the deadline is closer than this
 MIN_INTERVAL_H, MAX_INTERVAL_H = 12, 72   # weighing intervals outside this range are not used for fitting
@@ -74,7 +74,7 @@ def prepare_measurements(raw):
     for col in ['log_datetime', 'wr_start_date', 'wr_end_date', 'date_of_birth']:
         m[col] = pd.to_datetime(m[col])
     m['notes'] = m['notes'].fillna('') if 'notes' in m else ''
-    m['epoch'] = m['subject_id'] + ' ' + m['water_restriction_id']
+    m['epoch'] = m['subject_id'] + ' ' + m['water_restriction_epoch_id']
     m['days_on_wr'] = (m['log_datetime'] - m['wr_start_date']).dt.total_seconds() / 86400
     m['age_days'] = (m['log_datetime'] - m['date_of_birth']).dt.days
     m['rel_weight'] = 100 * m['weight'] / m['wr_start_weight']

@@ -81,7 +81,7 @@ class Subject(dj.Manual):
 class WaterRestriction(dj.Manual):
     definition = """
     -> Subject
-    water_restriction_id : varchar(16)   # WR epoch identifier, e.g. WR01
+    water_restriction_epoch_id : varchar(16)   # WR epoch identifier, e.g. WR01
     ---
     wr_start_date        : date
     wr_start_weight      : Decimal(4,2)  # baseline weight at start of this epoch (g)

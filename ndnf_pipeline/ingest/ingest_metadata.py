@@ -644,7 +644,7 @@ def ingest_water_restriction(dj):
             if wr_start_weight is None:
                 print(f"Skipping WR epoch {epoch} for {subject_id}: no start weight")
                 continue
-            wr_key = {'subject_id': subject_id, 'water_restriction_id': f'WR{epoch:02d}'}
+            wr_key = {'subject_id': subject_id, 'water_restriction_epoch_id': f'WR{epoch:02d}'}
             try:
                 lab.WaterRestriction().insert1({**wr_key,
                                                 'wr_start_date': wr_start_date,
@@ -667,17 +667,17 @@ def ingest_water_restriction(dj):
                 pass
 
     # epochs per subject, to assign each log row to the epoch it falls in
-    wr_start = lab.WaterRestriction().fetch('subject_id', 'water_restriction_id', 'wr_start_date', as_dict=True)
-    wr_end = {(r['subject_id'], r['water_restriction_id']): r['wr_end_date']
+    wr_start = lab.WaterRestriction().fetch('subject_id', 'water_restriction_epoch_id', 'wr_start_date', as_dict=True)
+    wr_end = {(r['subject_id'], r['water_restriction_epoch_id']): r['wr_end_date']
               for r in lab.WaterRestrictionEnd().fetch(as_dict=True)}
     epochs_by_subject = {}
     for r in wr_start:
         epochs_by_subject.setdefault(r['subject_id'], []).append(
-            (r['wr_start_date'], wr_end.get((r['subject_id'], r['water_restriction_id'])), r['water_restriction_id']))
+            (r['wr_start_date'], wr_end.get((r['subject_id'], r['water_restriction_epoch_id'])), r['water_restriction_epoch_id']))
 
     # --- WaterRestrictionLog part table from dedicated CSV ---
     df_wr = pd.read_csv(metadata_path + 'NDNF procedures_Water Restriction.csv')
-    existing_logs = {(r['subject_id'], r['water_restriction_id'], r['log_datetime']): r
+    existing_logs = {(r['subject_id'], r['water_restriction_epoch_id'], r['log_datetime']): r
                      for r in lab.WaterRestriction.WaterRestrictionLog().fetch(as_dict=True)}
     for _, row in df_wr.iterrows():
         subject_id = row['Mouse ID']
@@ -698,7 +698,7 @@ def ingest_water_restriction(dj):
         if not matching:
             print(f'No WaterRestriction epoch for {subject_id} on {log_date}, skipping log row')
             continue
-        water_restriction_id = max(matching)[1]
+        water_restriction_epoch_id = max(matching)[1]
 
         experimenter = row['Experimenter']
         weight = float(row['Weight (g)'])
@@ -710,7 +710,7 @@ def ingest_water_restriction(dj):
             weight_after_watering = round(weight + water_given + (water_earned or 0.0), 2)
         log_dict = {
             'subject_id':            subject_id,
-            'water_restriction_id':  water_restriction_id,
+            'water_restriction_epoch_id':  water_restriction_epoch_id,
             'log_datetime':          log_datetime,
             'user_name':             str(experimenter),# if not pd.isna(experimenter) else None,
             'weight':                weight,
@@ -719,7 +719,7 @@ def ingest_water_restriction(dj):
             'water_earned':          water_earned,
             'notes':                 str(row['Notes']) if not pd.isna(row['Notes']) else '',
         }
-        key = (subject_id, water_restriction_id, log_datetime)
+        key = (subject_id, water_restriction_epoch_id, log_datetime)
         if key in existing_logs:
             _update_wr_log_if_changed(existing_logs[key], log_dict)
             continue
@@ -731,7 +731,7 @@ def ingest_water_restriction(dj):
 
 def _update_wr_log_if_changed(existing, log_dict):
     """Bring an existing log row in line with the sheet (e.g. a value filled in or corrected later)."""
-    key = {k: log_dict[k] for k in ('subject_id', 'water_restriction_id', 'log_datetime')}
+    key = {k: log_dict[k] for k in ('subject_id', 'water_restriction_epoch_id', 'log_datetime')}
     for field in ('weight', 'weight_after_watering', 'water_given', 'water_earned', 'notes'):
         old, new = existing[field], log_dict[field]
         if field == 'notes':
