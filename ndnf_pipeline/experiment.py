@@ -69,6 +69,22 @@ class SessionDetails(dj.Manual):
     """
 
 @schema
+class RewardType(dj.Lookup):
+    definition = """
+    reward_type : varchar(32)   # liquid given by the reward valve, as named in the Water Restriction sheet
+    """
+    contents = zip(('Water', 'Sucrose 5%'))
+
+@schema
+class SessionRewardType(dj.Manual):
+    # from the 'Reward Type' column of the Water Restriction sheet (row of the session's day); Water when empty
+    definition = """
+    -> Session
+    ---
+    -> RewardType
+    """
+
+@schema
 class ForceDirection(dj.Lookup):
     definition = """
     force_direction  : varchar(2)

@@ -112,6 +112,55 @@ def _resolve_rig_for_subject(dj, subject_id):
         print('multiple rigs found for subject {}: {}, cannot resolve automatically'.format(subject_id, matches))
     return None
 
+VALVE_OUTPUT_BIT = 0x08        # Harp Behavior output line of the water valve (SupplyPort0)
+VALVE_MATCH_WINDOW = (-0.05, 1.0)  # (s) a valve opening this close to a GiveReward event belongs to it
+
+def _read_valve_openings(session_dir):
+    # every water valve opening in one raw folder, read from the Harp Behavior board:
+    # the rig writes the pulse length (ms) to register 49 (PulseSupplyPort0) and then opens the
+    # valve by writing the valve bit to register 34 (OutputSet).
+    # returns (opening times, pulse lengths in s, register-49 write times, register-49 values in s)
+    # in the Harp clock of the SoftwareEvents, or None if the registers were not logged
+    harp_dir = os.path.join(session_dir, 'behavior', 'Behavior.harp')
+    pulse_path = os.path.join(harp_dir, 'Behavior_49.bin')
+    output_set_path = os.path.join(harp_dir, 'Behavior_34.bin')
+    if not (os.path.exists(pulse_path) and os.path.exists(output_set_path)):
+        return None
+    pulse = harp.read(pulse_path, keep_type=True)
+    output_set = harp.read(output_set_path, keep_type=True)
+    if len(pulse) == 0 or len(output_set) == 0:   # empty register files (e.g. crashed recording)
+        return None
+    pulse = pulse.sort_index()
+    pulse_t = pulse.index.values
+    pulse_s = pulse[0].values.astype(float) / 1000
+    writes = output_set[(output_set['MessageType'] == 'WRITE') & ((output_set[0].values.astype(int) & VALVE_OUTPUT_BIT) > 0)]
+    open_t = writes.index.values
+    in_effect = np.searchsorted(pulse_t, open_t, side='right') - 1
+    open_s = np.where(in_effect >= 0, pulse_s[np.clip(in_effect, 0, None)], np.nan)
+    return open_t, open_s, pulse_t, pulse_s
+
+def _valve_time_from_rig_calibration(rig_output_dict, reward_size):
+    # what the rig software turns reward_amount into: (amount - offset) / slope ms, with the
+    # water valve calibration of the rig file (used only when the Harp registers are missing)
+    try:
+        calibration = rig_output_dict['calibration']['water_valve']
+        return (reward_size - calibration['offset']) / calibration['slope'] / 1000
+    except (KeyError, TypeError, ZeroDivisionError):
+        return None
+
+def _reward_valve_duration(valve_openings, reward_timestamp, fallback):
+    # (s) how long the valve was open for the reward given at reward_timestamp (Harp clock)
+    if valve_openings is not None:
+        open_t, open_s, pulse_t, pulse_s = valve_openings
+        candidates = np.where((open_t >= reward_timestamp + VALVE_MATCH_WINDOW[0]) &
+                              (open_t <= reward_timestamp + VALVE_MATCH_WINDOW[1]) & ~np.isnan(open_s))[0]
+        if len(candidates):
+            return float(open_s[candidates[0]])
+        in_effect = np.searchsorted(pulse_t, reward_timestamp, side='right') - 1
+        if in_effect >= 0:
+            return float(pulse_s[in_effect])   # no opening logged: pulse length that was set at the time
+    return fallback
+
 def _extract_block_trial_params(trial_statistics, data_version, tasklogic_dict, session_dict):
     # pulls everything needed to set up a block's task settings out of a single
     # block's trial_statistics dict (either a live ActiveBlock event or, for v1 /
@@ -119,8 +168,8 @@ def _extract_block_trial_params(trial_statistics, data_version, tasklogic_dict, 
     has_cue = trial_statistics['response_period']['has_cue']
     if data_version == 'v1':
         #old version of data structure. -  VVVVVVVVVV
-        reward_size = trial_statistics['left_harvest']['amount'] # TODO make this calibrated!!!
-        valve_open_time = trial_statistics['left_harvest']['amount']*0.05 # TODO make this calibrated!!!
+        reward_size = trial_statistics['left_harvest']['amount']
+        valve_open_time = trial_statistics['left_harvest']['amount']*0.05 # placeholder; reward events use the Harp valve log when available
         #old version of data structure. -   AAAAAAAAAAA
         # # old logic here: VVVVVVVVVVVVVV
         loadcell_limits_dict_ = {0:[tasklogic_dict['task_parameters']['operation_control']['force']['force_lookup_table']['left_min'],# TODO is it true that left corresponds to loadcell 0???
@@ -136,7 +185,7 @@ def _extract_block_trial_params(trial_statistics, data_version, tasklogic_dict, 
         action_channel = {0: 0, 1: 1}
     elif data_version in ['v2','v3']:
         reward_size = trial_statistics['response_period']['action']['reward_amount']['distribution_parameters']['value']
-        valve_open_time = reward_size*0.05 # TODO make this calibrated!!!
+        valve_open_time = reward_size*0.05 # placeholder; reward events use the Harp valve log when available
         lut_reference_name = trial_statistics.get('lut_reference') or trial_statistics.get('sampler', {}).get('lut_reference')
         if not lut_reference_name:
             lut_reference_name = 'gaussian_2d'
@@ -505,6 +554,9 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                     hit =np.asarray([a['data'] for a in data_dict[reward_string]])==True
 
                 lickometer_data = harp.read(os.path.join(session_dir,'behavior/Lickometer.harp/LicketySplit_32.bin'), columns=[0])
+                valve_openings = _read_valve_openings(session_dir)
+                if valve_openings is None:
+                    print('no valve registers in {}, reward durations come from the rig calibration'.format(session_dir))
                 loadcell_data = harp.read(os.path.join(session_dir,"behavior/LoadCells.harp/LoadCells_33.bin"))
                 spout_csv = os.path.join(session_dir,'behavior/OperationControl/SpoutPosition.csv')
                 lickport_df = pd.read_csv(spout_csv)
@@ -664,6 +716,9 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                         block_params = _extract_block_trial_params(block_trial_statistics, data_version, tasklogic_dict, session_dict)
                         current_block_has_cue = block_params['has_cue']
                         valve_open_time = block_params['valve_open_time']
+                        reward_valve_fallback = _valve_time_from_rig_calibration(rig_output_dict, block_params['reward_size'])
+                        if reward_valve_fallback is None:
+                            reward_valve_fallback = valve_open_time
 
                         distance = np.diff(block_params['start_end_mm'])[0]
                         forcemap_file = os.path.join(session_dir,"behavior/OperationControl/{}.tiff".format(block_params['lut_reference_name']))
@@ -814,7 +869,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                                         'trial_event_type':'reward',
                                         'trial_event_id':trial_event_id,
                                         'trial_event_time': reward_timestamp - trial_start_time,
-                                        'trial_event_duration': valve_open_time,
+                                        'trial_event_duration': _reward_valve_duration(valve_openings, reward_timestamp, reward_valve_fallback),  # (s) from the Harp valve log
                                             }
                             trial_event_id+=1
                             trial_event_list.append(reward_dict)
@@ -909,6 +964,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                     'task_settings': task_settings_dict_list,
                     'force_axes': task_setting_dict_part_list,
                     'blocks': block_dict_list,
+                    'reward_events': [e for e in trial_event_list if e['trial_event_type'] == 'reward'],
                 }
                 continue
             with dj.conn().transaction:
@@ -936,5 +992,115 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 dj.conn().ping()
     if dry_run:
         return dry_run_results
-                
+    ingest_session_reward_type(dj)
 
+
+DEFAULT_REWARD_TYPE = 'Water'
+
+def _wr_reward_types(dj):
+    # {(subject_id, date): reward type} from the 'Reward Type' column of the Water Restriction sheet.
+    # Rows of a training day (with a training type) take precedence over other rows of that day.
+    df_wr = pd.read_csv(dj.config['path.metadata']+'NDNF procedures_Water Restriction.csv')
+    if 'Reward Type' not in df_wr.columns:
+        return {}
+    df_wr = df_wr[df_wr['Reward Type'].notna() & (df_wr['Reward Type'].astype(str).str.strip() != '')].copy()
+    df_wr['date'] = pd.to_datetime(df_wr['Timestamp'].astype(str).str.strip(), format='%m/%d/%Y %H:%M:%S', errors='coerce').dt.date
+    df_wr['is_training'] = df_wr['Training type'].apply(_is_valid_training_type)
+    reward_types = {}
+    for (subject_id, day), rows in df_wr.dropna(subset=['date']).groupby(['Mouse ID', 'date']):
+        types = rows.sort_values('is_training')['Reward Type'].astype(str).str.strip()
+        if types.nunique() > 1:
+            print('{} on {}: several reward types in the Water Restriction sheet {}, using {}'.format(
+                subject_id, day, sorted(set(types)), types.iloc[-1]))
+        reward_types[(subject_id, day)] = types.iloc[-1]
+    return reward_types
+
+def ingest_session_reward_type(dj, dry_run=False):
+    # fills / updates experiment.SessionRewardType for every session: the Reward Type of the
+    # Water Restriction sheet on the session's day, or Water if it is not filled out
+    reward_types = _wr_reward_types(dj)
+    stored = {(r['subject_id'], r['session']): r['reward_type']
+              for r in experiment.SessionRewardType.fetch(as_dict=True)}
+    known_types = set(experiment.RewardType.fetch('reward_type'))
+    n_new = n_changed = 0
+    for key in experiment.Session.proj('session_date').fetch(as_dict=True, order_by='subject_id, session'):
+        reward_type = reward_types.get((key['subject_id'], key['session_date']), DEFAULT_REWARD_TYPE)
+        session_key = {'subject_id': key['subject_id'], 'session': key['session']}
+        previous = stored.get((key['subject_id'], key['session']))
+        if previous == reward_type:
+            continue
+        if dry_run:
+            print('{} session {} ({}): {} -> {}'.format(key['subject_id'], key['session'], key['session_date'], previous, reward_type))
+        else:
+            if reward_type not in known_types:
+                print('new reward type: {}'.format(reward_type))
+                experiment.RewardType.insert1({'reward_type': reward_type}, skip_duplicates=True)
+                known_types.add(reward_type)
+            if previous is None:
+                experiment.SessionRewardType.insert1({**session_key, 'reward_type': reward_type})
+            else:
+                print('{} session {} ({}): reward type {} -> {}'.format(key['subject_id'], key['session'], key['session_date'], previous, reward_type))
+                experiment.SessionRewardType.update1({**session_key, 'reward_type': reward_type})
+        n_new += previous is None
+        n_changed += previous is not None
+    print('session reward type: {} new, {} changed{}'.format(n_new, n_changed, ' (dry run)' if dry_run else ''))
+
+
+def update_reward_valve_durations(dj, only=None, dry_run=True):
+    # re-derives the valve opening time of every ingested reward event from the Harp valve log
+    # (same code path as the ingest, run as a dry run) and updates trial_event_duration where it
+    # differs. Sessions whose recomputed reward events do not match the stored ones are skipped.
+    # Works one subject at a time (a raw-data read error skips that subject; it is listed at the end).
+    # only: optional set of (subject_id, session_date)
+    sessions_with_rewards = (experiment.Session & (experiment.TrialEvent & {'trial_event_type': 'reward'})).fetch(
+        'subject_id', 'session_date')
+    by_subject = {}
+    for subject_id, session_date in zip(*sessions_with_rewards):
+        if only is None or (subject_id, session_date) in only:
+            by_subject.setdefault(subject_id, set()).add((subject_id, session_date))
+    n_updated = n_sessions = 0
+    failed = []
+    for subject_id in sorted(by_subject):
+        try:
+            results = ingest_behavior_sessions(dj, dry_run=True, only=by_subject[subject_id])
+        except Exception as err:
+            print('{}: could not re-read the raw data ({}: {}), skipping'.format(subject_id, type(err).__name__, err))
+            failed.append(subject_id)
+            continue
+        n_up, n_ses = _apply_reward_duration_changes(dj, results, dry_run)
+        n_updated += n_up
+        n_sessions += n_ses
+    print('{} reward events in {} sessions {}'.format(n_updated, n_sessions, 'to update (dry run)' if dry_run else 'updated'))
+    if failed:
+        print('failed subjects (run again with only=...): {}'.format(failed))
+    return failed
+
+def _apply_reward_duration_changes(dj, results, dry_run):
+    n_updated = n_sessions = 0
+    for (subject_id, session), result in results.items():
+        stored = {(e['trial'], e['trial_event_id']): e for e in
+                  (experiment.TrialEvent & {'subject_id': subject_id, 'session': session,
+                                            'trial_event_type': 'reward'}).fetch(as_dict=True)}
+        recomputed = {(e['trial'], e['trial_event_id']): e for e in result.get('reward_events', [])}
+        if not stored:
+            continue
+        if set(stored) != set(recomputed):
+            print('{} session {}: {} stored vs {} recomputed reward events, skipping'.format(
+                subject_id, session, len(stored), len(recomputed)))
+            continue
+        changes = [(key, float(recomputed[key]['trial_event_duration'])) for key in stored
+                   if round(float(stored[key]['trial_event_duration']), 5) != round(float(recomputed[key]['trial_event_duration']), 5)]
+        if not changes:
+            continue
+        n_sessions += 1
+        n_updated += len(changes)
+        durations = sorted({round(d * 1000) for _, d in changes})
+        print('{} session {}: {} reward durations -> {} ms{}'.format(subject_id, session, len(changes), durations,
+                                                                    ' (dry run)' if dry_run else ''))
+        if not dry_run:
+            with dj.conn().transaction:
+                for (trial, trial_event_id), duration in changes:
+                    experiment.TrialEvent.update1({**{k: stored[(trial, trial_event_id)][k] for k in
+                                                      ['subject_id', 'session', 'trial', 'trial_event_type', 'trial_event_id']},
+                                                   'trial_event_duration': duration})
+    return n_updated, n_sessions

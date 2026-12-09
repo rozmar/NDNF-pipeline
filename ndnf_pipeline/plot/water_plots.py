@@ -1,0 +1,194 @@
+"""Plots for the Water Status / Water Plan GUI tabs (see ndnf_pipeline.water_restriction_model)."""
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from ndnf_pipeline.water_restriction_model import MAX_HOURS_WITHOUT_WATER, MAX_WATER_ML, STATUS_COLORS, MODELS
+
+
+def plot_hours_since_water(status, max_hours=MAX_HOURS_WITHOUT_WATER, highlight=None, now=None):
+    """Bar per WR epoch: hours since the last water, colored by status; highlight: epochs drawn with a thick edge."""
+    now = pd.Timestamp.now() if now is None else now
+    highlight = set(highlight or [])
+    fig, ax = plt.subplots(figsize=(10, 0.4 * max(len(status), 1) + 1.8))
+    if not len(status):
+        ax.text(0.5, 0.5, 'No mouse on water restriction', ha='center', va='center', transform=ax.transAxes)
+        ax.axis('off')
+        return fig
+    s = status.iloc[::-1]
+    ax.barh(s['epoch'], s['hours since water'], color=s['status'].map(STATUS_COLORS), edgecolor='k',
+            linewidth=[2.5 if e in highlight else 0.8 for e in s['epoch']])
+    for y, (_, r) in enumerate(s.iterrows()):
+        ax.text(r['hours since water'] + 0.5, y, f"{r['status']}  (deadline {r['deadline']:%a %H:%M})",
+                va='center', fontsize=8)
+    ax.axvline(24, color='gray', ls='--', lw=1, label='routine (24 h)')
+    ax.axvline(max_hours, color='red', lw=2, label=f'limit ({max_hours} h)')
+    ax.set_xlim(0, max(max_hours * 1.35, s['hours since water'].max() * 1.35))
+    ax.set_xlabel(f'Hours since last water (now: {now:%Y-%m-%d %H:%M})')
+    ax.legend(loc='lower right', fontsize=8)
+    ax.grid(alpha=0.3, axis='x')
+    fig.tight_layout()
+    return fig
+
+
+def plot_water_plan(planner, model, epochs, target_pct, hours, days=7, weights=None, water_per_day=None,
+                    history_days=14):
+    """Left: expected weight at the next weighing (`hours` after watering) vs. the amount of water.
+    Right: weight history and projection over `days` days with the same water every day."""
+    weights = weights or {}
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.5), gridspec_kw={'width_ratios': [1, 1.3]})
+    if not epochs:
+        for ax in axes:
+            ax.text(0.5, 0.5, 'Select one or more mice', ha='center', va='center', transform=ax.transAxes)
+            ax.axis('off')
+        return fig
+    colors = {e: plt.cm.tab10(i % 10) for i, e in enumerate(epochs)}
+    max_obs = planner.max_observed_water
+    solutions = {}
+    for epoch in epochs:
+        last = planner.latest(epoch)
+        w0 = float(weights.get(epoch, last['weight']))
+        solutions[epoch] = planner.water_for_target(model, epoch, w0, float(last['wr_start_weight']) * target_pct / 100, hours)
+    finite = [x for x in solutions.values() if not np.isnan(x)]
+    water = np.linspace(0, min(MAX_WATER_ML, max([4.0, 1.3 * max_obs] + [1.15 * x for x in finite])), 80)
+
+    # --- left: dose-response for the next weighing ---
+    ax = axes[0]
+    ax.axvspan(max_obs, water[-1], color='0.92', label='more than mice have received')
+    for epoch in epochs:
+        last = planner.latest(epoch)
+        baseline = float(last['wr_start_weight'])
+        w0 = float(weights.get(epoch, last['weight']))
+        rel = [100 * planner.predict_next(model, epoch, w0, x, hours) / baseline for x in water]
+        ax.plot(water, rel, color=colors[epoch], lw=2, label=f'{epoch} (now {100 * w0 / baseline:.1f} %)')
+        x_target = solutions[epoch]
+        if not np.isnan(x_target):
+            ax.plot(x_target, 100 * planner.predict_next(model, epoch, w0, x_target, hours) / baseline, 'o',
+                    color=colors[epoch], ms=8, mec='k')
+            ax.annotate(f'{x_target:.1f} ml', (x_target, target_pct), xytext=(4, -12), textcoords='offset points',
+                        fontsize=8, color=colors[epoch])
+    ax.axhline(target_pct, color='k', ls='--', lw=1)
+    ax.set_xlabel('Water drunk (ml, incl. water earned in the task)')
+    ax.set_ylabel(f'Expected weight {hours:g} h later (% of baseline)')
+    ax.set_title(f'Next weighing in {hours:g} h: target {target_pct:g} % (dots)', fontsize=10)
+    ax.legend(fontsize=7)
+    ax.grid(alpha=0.3)
+
+    # --- right: history + projection ---
+    ax = axes[1]
+    for epoch in epochs:
+        c = colors[epoch]
+        last = planner.latest(epoch)
+        baseline = float(last['wr_start_weight'])
+        t0 = last['log_datetime']
+        hist = planner.meas[(planner.meas['epoch'] == epoch)
+                            & (planner.meas['log_datetime'] >= t0 - pd.Timedelta(days=history_days))]
+        ax.plot((hist['log_datetime'] - t0).dt.total_seconds() / 86400, hist['rel_weight'], 'o-', color=c, ms=3,
+                lw=1, alpha=0.6)
+        w0 = float(weights.get(epoch, last['weight']))
+        target = baseline * target_pct / 100
+        strategies = [('catch-up', planner.daily_water_to_reach(model, epoch, w0, target, days, hours), '-', 2),
+                      ('hold', planner.water_for_target(model, epoch, target, target, 24.0), '--', 1)]
+        if water_per_day is not None:
+            strategies.append(('entered', water_per_day, ':', 2))
+        for name, x, style, lw in strategies:
+            if x is None or np.isnan(x):
+                continue
+            h, w = planner.project(model, epoch, w0, x, days, hours)
+            ax.plot(h / 24, 100 * w / baseline, style, color=c, lw=lw,
+                    label=f'{epoch}: {x:.2f} ml/day ({name})')
+    ax.axhline(target_pct, color='k', ls='--', lw=1)
+    ax.axvline(0, color='gray', lw=1)
+    ax.set_xlabel('Days from the latest weighing')
+    ax.set_ylabel('Weight (% of baseline)')
+    ax.set_title(f'History and projection with the same water every day\n(solid: reach {target_pct:g} % in {days} days, '
+                 f'dashed: hold at {target_pct:g} %' + (', dotted: entered amount)' if water_per_day is not None else ')'),
+                 fontsize=9)
+    ax.legend(fontsize=7, loc='upper left', bbox_to_anchor=(1.01, 1.0), borderaxespad=0)
+    ax.grid(alpha=0.3)
+    fig.suptitle(f'Model: {MODELS[model][0]}', fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=(85, 80), highlight=None,
+                     show_after_watering=True):
+    """Weight (% baseline), water drunk and weight (g) over time for the selected WR epochs.
+
+    meas: water_restriction_model.load_measurements(lab); epochs: e.g. ['M033 WR01', 'M034 WR01'].
+    x_axis: 'date' or 'days' (days on water restriction). last_days: only the last N days (None = all).
+    Before-watering weights are the line; with show_after_watering, a thin vertical tick goes up to the
+    weight after watering. Water: filled = total drunk, open = earned in the task.
+    """
+    import matplotlib.dates as mdates
+
+    highlight = set(highlight or [])
+    fig, axes = plt.subplots(3, 1, figsize=(13, 10), sharex=True, gridspec_kw={'height_ratios': [1.4, 1, 1]})
+    if not epochs:
+        axes[0].text(0.5, 0.5, 'Select one or more mice', ha='center', va='center', transform=axes[0].transAxes,
+                     fontsize=12)
+        for ax in axes:
+            ax.set_axis_off()
+        return fig
+    data = meas[meas['epoch'].isin(epochs)]
+    if last_days is not None:
+        data = data[data['log_datetime'] >= pd.Timestamp.now() - pd.Timedelta(days=last_days)]
+    cmap = plt.cm.tab10 if len(epochs) <= 10 else plt.cm.tab20
+    colors = {e: cmap(i % cmap.N) for i, e in enumerate(epochs)}
+    ax_rel, ax_water, ax_g = axes
+
+    for epoch in epochs:
+        g = data[data['epoch'] == epoch]
+        if not len(g):
+            continue
+        x = g['log_datetime'] if x_axis == 'date' else g['days_on_wr']
+        c = colors[epoch]
+        lw, ms = (2.6, 5) if epoch in highlight else (1.4, 3.5)
+        baseline = g['wr_start_weight'].iloc[0]
+        ax_rel.plot(x, g['rel_weight'], '-o', color=c, lw=lw, ms=ms, label=epoch, zorder=3)
+        ax_g.plot(x, g['weight'], '-o', color=c, lw=lw, ms=ms, zorder=3)
+        if show_after_watering:
+            after = g['weight_after_watering']
+            ok = after.notna()
+            ax_rel.vlines(x[ok], g.loc[ok, 'rel_weight'], 100 * after[ok] / baseline, color=c, lw=1, alpha=0.45)
+            ax_g.vlines(x[ok], g.loc[ok, 'weight'], after[ok], color=c, lw=1, alpha=0.45)
+        ax_water.plot(x, g['intake'], '-o', color=c, lw=lw * 0.7, ms=ms, alpha=0.9)
+        earned = g['water_earned'] > 0
+        ax_water.scatter(x[earned], g.loc[earned, 'water_earned'], s=28, facecolor='white', edgecolor=c, lw=1.2,
+                         zorder=4)
+
+    lowest = min(reference_pct) if reference_pct else None
+    for pct in reference_pct or []:
+        ax_rel.axhline(pct, color='0.35', ls='--', lw=1, zorder=1)
+        ax_rel.annotate(f'{pct:g} %', xy=(1.0, pct), xycoords=('axes fraction', 'data'), xytext=(3, 0),
+                        textcoords='offset points', va='center', fontsize=8, color='0.35')
+    if lowest is not None:
+        ax_rel.axhspan(0, lowest, color='#ffdddd', zorder=0)
+    rel = data['rel_weight'].dropna()
+    if len(rel):
+        ax_rel.set_ylim(min(rel.min(), lowest or rel.min()) - 3, max(rel.max(), 100) + 3)
+
+    ax_rel.set_ylabel('Weight (% of baseline)')
+    ax_water.set_ylabel('Water drunk (ml)')
+    ax_g.set_ylabel('Weight (g)')
+    ax_rel.set_title('Before watering (line)' + (', up to after watering (tick)' if show_after_watering else '')
+                     + '  ·  water: filled = total drunk, open = earned in the task', fontsize=10, loc='left')
+    for ax in axes:
+        ax.grid(alpha=0.25)
+        ax.spines[['top', 'right']].set_visible(False)
+    ax_water.set_ylim(bottom=0)
+    if x_axis == 'date':
+        locator = mdates.AutoDateLocator()
+        ax_g.xaxis.set_major_locator(locator)
+        ax_g.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+        ax_g.set_xlabel('Date')
+    else:
+        ax_g.set_xlabel('Days on water restriction')
+    if ax_rel.get_legend_handles_labels()[0]:
+        ax_rel.legend(loc='upper left', bbox_to_anchor=(1.03, 1.0), fontsize=8, frameon=False,
+                      ncol=1 if len(epochs) <= 20 else 2)
+    else:
+        ax_rel.text(0.5, 0.5, 'No weighings of the selected mice in this time range', ha='center', va='center',
+                    transform=ax_rel.transAxes)
+    fig.tight_layout()
+    return fig

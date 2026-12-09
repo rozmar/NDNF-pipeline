@@ -492,6 +492,15 @@ def ingest_surgeries(dj):
             
             surgeryidx += 1
 
+def _parse_sheet_date(value):
+    # 'YYYY/MM/DD' dates of the experimenters sheets; None for empty / '-' / unparseable
+    if value is None or pd.isna(value) or str(value).strip() in ('', '-'):
+        return None
+    try:
+        return datetime.strptime(str(value).strip(), '%Y/%m/%d').date()
+    except ValueError:
+        return None
+
 def ingest_devices_and_calibrations(dj):
 
     print('adding devices')
@@ -524,6 +533,21 @@ def ingest_devices_and_calibrations(dj):
             lab.Device().insert1(device_dict)
         except dj.errors.DuplicateError:
             pass
+        installation_date = _parse_sheet_date(row['Device added date'])
+        if installation_date is None:
+            print('no valid "Device added date" for {} {}: {!r}'.format(row['Rig ID'], row['Device name'], row['Device added date']))
+            continue
+        installation = {'rig': row['Rig ID'], 'device': row['Device name'], 'installation_date': installation_date,
+                        'removal_date': _parse_sheet_date(row.get('Device removed date')),
+                        'installation_notes': device_dict['description'][:256]}
+        stored = lab.Device.DeviceInstallation & {k: installation[k] for k in ['rig', 'device', 'installation_date']}
+        if not stored:
+            lab.Device.DeviceInstallation.insert1(installation)
+        else:
+            previous = stored.fetch1()
+            if previous['removal_date'] != installation['removal_date'] or previous['installation_notes'] != installation['installation_notes']:
+                print('updating installation {}'.format(installation))
+                lab.Device.DeviceInstallation.update1(installation)
 
     df_calibrations = pd.read_csv(dj.config['path.metadata']+'NDNF experimenters_Calibration.csv')
     for index, row in df_calibrations.iterrows():
@@ -567,47 +591,97 @@ def ingest_devices_and_calibrations(dj):
         else:
             print('Unknown device type for calibration ingestion: ', device)
 
+# Surgery-sheet columns describing water restriction epochs, e.g.
+# 'water restriction start date (2)', 'water restriction start weight (2)',
+# 'water restriction end date (2)'. The number in parentheses is the epoch.
+_WR_COLUMN_RE = re.compile(r'^\s*water restriction (start date|start weight|end date)\s*\((\d+)\)\s*$',
+                           re.IGNORECASE)
+
+
+def _wr_epoch_columns(columns):
+    """Map epoch number -> {'start date': col, 'start weight': col, 'end date': col} from the surgery sheet header."""
+    epochs = {}
+    for col in columns:
+        match = _WR_COLUMN_RE.match(str(col))
+        if match:
+            epochs.setdefault(int(match.group(2)), {})[match.group(1).lower()] = col
+    return dict(sorted(epochs.items()))
+
+
+def _parse_wr_date(value):
+    """Parse a 'year/month/day' spreadsheet cell; None if blank or unparseable."""
+    if pd.isna(value) or str(value).strip() in ('', '-'):
+        return None
+    try:
+        return datetime.strptime(str(value).strip(), '%Y/%m/%d').date()
+    except ValueError:
+        return None
+
+
 def ingest_water_restriction(dj):
     print('adding water restriction info')
     metadata_path = dj.config['path.metadata']
     df_surgery = pd.read_csv(metadata_path + 'NDNF procedures_Surgeries.csv')
     df_surgery = df_surgery[1:]  # skip explanation row
+    epoch_columns = _wr_epoch_columns(df_surgery.columns)
 
-    # --- WaterRestriction master entries from surgery sheet ---
+    # --- WaterRestriction master + WaterRestrictionEnd, one entry per epoch ---
     for _, item in df_surgery.iterrows():
-        start_date_val = item.get('water restriction start date (1)')
-        start_weight_val = item.get('water restriction start weight (1)')
-        if pd.isna(start_date_val) or pd.isna(start_weight_val):
+        subject_id = item['Mouse ID']
+        if not isinstance(subject_id, str):
             continue
-        if not isinstance(start_date_val, str) or not isinstance(start_weight_val, (int, float, str)):
-            continue
-        try:
-            wr_start_date = datetime.strptime(str(start_date_val).strip(), '%Y/%m/%d').date()
-        except ValueError:
-            print(f"Skipping invalid WR start date for {item['Mouse ID']}: {start_date_val}")
-            continue
-        wr_dict = {
-            'subject_id':            item['Mouse ID'],
-            'water_restriction_id':  item['Mouse ID'],
-            'wr_start_date':         wr_start_date,
-            'wr_start_weight':       float(start_weight_val),
-        }
-        try:
-            lab.WaterRestriction().insert1(wr_dict)
-        except dj.errors.DuplicateError:
-            pass
+        for epoch, cols in epoch_columns.items():
+            if 'start date' not in cols or 'start weight' not in cols:
+                continue
+            start_date_val = item.get(cols['start date'])
+            if pd.isna(start_date_val) or str(start_date_val).strip() in ('', '-'):
+                continue
+            wr_start_date = _parse_wr_date(start_date_val)
+            if wr_start_date is None:
+                print(f"Skipping invalid WR start date for {subject_id} epoch {epoch}: {start_date_val}")
+                continue
+            wr_start_weight = _to_float_or_none(item.get(cols['start weight']))
+            if wr_start_weight is None:
+                print(f"Skipping WR epoch {epoch} for {subject_id}: no start weight")
+                continue
+            wr_key = {'subject_id': subject_id, 'water_restriction_id': f'WR{epoch:02d}'}
+            try:
+                lab.WaterRestriction().insert1({**wr_key,
+                                                'wr_start_date': wr_start_date,
+                                                'wr_start_weight': wr_start_weight})
+            except dj.errors.DuplicateError:
+                pass
+
+            end_date_val = item.get(cols['end date']) if 'end date' in cols else None
+            wr_end_date = _parse_wr_date(end_date_val)
+            if wr_end_date is None:
+                if not (end_date_val is None or pd.isna(end_date_val) or str(end_date_val).strip() in ('', '-')):
+                    print(f"Skipping invalid WR end date for {subject_id} epoch {epoch}: {end_date_val}")
+                continue  # epoch still active
+            if wr_end_date < wr_start_date:
+                print(f"WR end date before start date for {subject_id} epoch {epoch}, skipping end date")
+                continue
+            try:
+                lab.WaterRestrictionEnd().insert1({**wr_key, 'wr_end_date': wr_end_date})
+            except dj.errors.DuplicateError:
+                pass
+
+    # epochs per subject, to assign each log row to the epoch it falls in
+    wr_start = lab.WaterRestriction().fetch('subject_id', 'water_restriction_id', 'wr_start_date', as_dict=True)
+    wr_end = {(r['subject_id'], r['water_restriction_id']): r['wr_end_date']
+              for r in lab.WaterRestrictionEnd().fetch(as_dict=True)}
+    epochs_by_subject = {}
+    for r in wr_start:
+        epochs_by_subject.setdefault(r['subject_id'], []).append(
+            (r['wr_start_date'], wr_end.get((r['subject_id'], r['water_restriction_id'])), r['water_restriction_id']))
 
     # --- WaterRestrictionLog part table from dedicated CSV ---
     df_wr = pd.read_csv(metadata_path + 'NDNF procedures_Water Restriction.csv')
+    existing_logs = {(r['subject_id'], r['water_restriction_id'], r['log_datetime']): r
+                     for r in lab.WaterRestriction.WaterRestrictionLog().fetch(as_dict=True)}
     for _, row in df_wr.iterrows():
-        subject_id     =      water_restriction_id = row['Mouse ID']
+        subject_id = row['Mouse ID']
         if not isinstance(subject_id, str):
-            continue
-
-        # skip if the master entry doesn't exist
-        if len(lab.WaterRestriction() & {'subject_id': subject_id,
-                                         'water_restriction_id': water_restriction_id}) == 0:
-            print(f'No WaterRestriction entry for {subject_id} / {water_restriction_id}, skipping log row')
             continue
 
         try:
@@ -616,22 +690,60 @@ def ingest_water_restriction(dj):
             print(f"Skipping invalid timestamp for {subject_id}: {row['Timestamp']}")
             continue
 
+        # the epoch this log row belongs to: started on/before the log date and
+        # not yet ended (end date inclusive); latest start wins if they overlap
+        log_date = log_datetime.date()
+        matching = [(start, wr_id) for start, end, wr_id in epochs_by_subject.get(subject_id, [])
+                    if start <= log_date and (end is None or log_date <= end)]
+        if not matching:
+            print(f'No WaterRestriction epoch for {subject_id} on {log_date}, skipping log row')
+            continue
+        water_restriction_id = max(matching)[1]
+
         experimenter = row['Experimenter']
+        weight = float(row['Weight (g)'])
+        water_given = _to_float_or_none(row['Water given (ml)']) or 0.0
+        water_earned = _to_float_or_none(row.get('Water earned during the task (ml)'))
+        weight_after_watering = _to_float_or_none(row['Weight after watering (g)'])
+        if weight_after_watering is None and (water_given or water_earned):
+            # not weighed after watering: assume all water given + earned in the task was drunk
+            weight_after_watering = round(weight + water_given + (water_earned or 0.0), 2)
         log_dict = {
             'subject_id':            subject_id,
             'water_restriction_id':  water_restriction_id,
             'log_datetime':          log_datetime,
             'user_name':             str(experimenter),# if not pd.isna(experimenter) else None,
-            'weight':                float(row['Weight (g)']),
-            'weight_after_watering': _to_float_or_none(row['Weight after watering (g)']),
-            'water_given':           _to_float_or_none(row['Water given (ml)']) or 0.0,
-            'water_earned':          None,
+            'weight':                weight,
+            'weight_after_watering': weight_after_watering,
+            'water_given':           water_given,
+            'water_earned':          water_earned,
             'notes':                 str(row['Notes']) if not pd.isna(row['Notes']) else '',
         }
+        key = (subject_id, water_restriction_id, log_datetime)
+        if key in existing_logs:
+            _update_wr_log_if_changed(existing_logs[key], log_dict)
+            continue
         try:
             lab.WaterRestriction.WaterRestrictionLog().insert1(log_dict)
         except dj.errors.DuplicateError:
             pass
+
+
+def _update_wr_log_if_changed(existing, log_dict):
+    """Bring an existing log row in line with the sheet (e.g. a value filled in or corrected later)."""
+    key = {k: log_dict[k] for k in ('subject_id', 'water_restriction_id', 'log_datetime')}
+    for field in ('weight', 'weight_after_watering', 'water_given', 'water_earned', 'notes'):
+        old, new = existing[field], log_dict[field]
+        if field == 'notes':
+            changed = (old or '') != (new or '')
+        elif old is None or new is None:
+            changed = (old is None) != (new is None)
+        else:   # compare at the precision the table stores
+            decimals = 2 if field.startswith('weight') else 3
+            changed = round(float(old), decimals) != round(float(new), decimals)
+        if changed:
+            lab.WaterRestriction.WaterRestrictionLog.update1({**key, field: new})
+            print(f"updated {key['subject_id']} {key['log_datetime']} {field}: {old} -> {new}")
 
 
 def ingest_death(dj):

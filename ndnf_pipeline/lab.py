@@ -101,6 +101,17 @@ class WaterRestriction(dj.Manual):
 
 
 @schema
+class WaterRestrictionEnd(dj.Manual):
+    # Inserted once a WR epoch is over (the end date is not known when the epoch
+    # starts). Epochs still running today: lab.WaterRestriction - lab.WaterRestrictionEnd
+    definition = """
+    -> WaterRestriction
+    ---
+    wr_end_date          : date          # last day of this water restriction epoch
+    """
+
+
+@schema
 class VirusSource(dj.Lookup):
     definition = """
     virus_source   : varchar(60)
@@ -326,6 +337,17 @@ class Device(dj.Lookup):
         ---        
         calibration_details =''  : varchar(512)
         calibration_dict         : longblob
+        """
+
+    class DeviceInstallation(dj.Part):
+        # every row of the Devices sheet: when this device was (re)installed on the rig,
+        # e.g. a water valve swapped for a new one under the same device name
+        definition = """
+        -> master
+        installation_date        : date
+        ---
+        removal_date = null      : date
+        installation_notes = ''  : varchar(256)
         """
 
 @schema
