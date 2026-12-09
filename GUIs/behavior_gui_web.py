@@ -48,6 +48,7 @@ import matplotlib
 matplotlib.use("Agg")  # figures are built headless, then embedded as images below
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
 import panel as pn
 import holoviews as hv
@@ -579,18 +580,129 @@ class TrialsPerMouseTab:
         self.app.run_plot(work_trend, self.trend_pane)
 
 
+WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
+
+
 class WaterRestrictionTab:
-    """Weight / water-consumed logs for every mouse on water restriction; selected subject is highlighted."""
+    """Weight and water over time for the selected WR epochs (mice); the top-bar subject is drawn thicker."""
 
     title = "Water Restriction"
 
     def __init__(self, app):
         self.app = app
+        self.meas = None
+        self._guard = _Guard()
+        self.institute_select = pn.widgets.Select(name="Institute", options=["KOKI", "All"], value="KOKI", width=180)
+        self.ended_cb = pn.widgets.Checkbox(name="Include ended WR epochs", value=False)
+        self.mouse_select = pn.widgets.MultiSelect(name="Mice (WR epochs)", options=[], size=16, width=180)
+        all_btn = pn.widgets.Button(name="All", width=70)
+        none_btn = pn.widgets.Button(name="None", width=70)
+        all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
+        none_btn.on_click(lambda e: self._select([]))
+        reload_btn = pn.widgets.Button(name="Reload data", width=180)
+        reload_btn.on_click(lambda e: self.reload(force=True))
+
+        self.x_select = pn.widgets.RadioButtonGroup(options=["Date", "Days on WR"], value="Date", width=200)
+        self.range_select = pn.widgets.Select(name="Time range", options=list(WR_RANGES), value="Last 30 days", width=140)
+        self.after_cb = pn.widgets.Checkbox(name="Show weight after watering", value=False)
+        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
+        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        for w in (self.mouse_select, self.x_select, self.range_select, self.after_cb):
+            w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
+        self.institute_select.param.watch(lambda e: self.reload_mice(), "value")
+        self.ended_cb.param.watch(lambda e: self.reload_mice(), "value")
+
+        self.pane = make_plot_pane()
+        left = pn.Column(self.institute_select, self.ended_cb, self.mouse_select, pn.Row(all_btn, none_btn),
+                         reload_btn, width=200)
+        controls = pn.Row(self.x_select, self.range_select, self.after_cb, refresh_btn, self.auto_refresh_cb)
+        self.panel = pn.Row(left, pn.Column(controls, self.pane))
+
+    def on_subject_changed(self):
+        if self.meas is None:
+            self.reload()
+        else:
+            self.refresh()
+
+    def reload(self, force=False):
+        if self.app.lab is None:
+            return
+        from ndnf_pipeline.water_restriction_model import load_measurements
+        try:
+            self.meas = load_measurements(self.app.lab)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        self.reload_mice()
+
+    def reload_mice(self):
+        if self.meas is None:
+            return
+        from ndnf_pipeline.water_restriction_model import active_epochs
+        institute = None if self.institute_select.value == "All" else self.institute_select.value
+        if self.ended_cb.value:
+            ep = self.meas.drop_duplicates("epoch")
+            epochs = sorted(ep.loc[(ep["institute_id"] == institute) if institute else slice(None), "epoch"])
+        else:
+            epochs = sorted(active_epochs(self.meas, institute=institute)["epoch"])
+        previous = [e for e in self.mouse_select.value if e in epochs]
+        with self._guard:
+            self.mouse_select.options = epochs
+            self.mouse_select.value = previous or ([] if self.ended_cb.value else list(epochs))
+        self.refresh()
+
+    def _select(self, epochs):
+        with self._guard:
+            self.mouse_select.value = epochs
+        self.refresh()
+
+    def refresh(self, *_, force=False):
+        if not force and not self.auto_refresh_cb.value:
+            return
+        if self.meas is None:
+            return
+        from ndnf_pipeline.plot.water_plots import plot_wr_overview
+        subject_id, _ = self.app.get_selected_subject_session()
+        epochs = list(self.mouse_select.value)
+
+        def work():
+            return plot_wr_overview(self.meas, epochs, x_axis="date" if self.x_select.value == "Date" else "days",
+                                    last_days=WR_RANGES[self.range_select.value],
+                                    highlight=[e for e in epochs if e.split()[0] == subject_id],
+                                    show_after_watering=self.after_cb.value)
+
+        self.app.run_plot(work, self.pane)
+
+INSTITUTE_DEFAULT = "KOKI"   # Water Status / Water Plan list the mice of this institute ("All" = every mouse)
+
+
+def _status_table(status):
+    """Water status as a display table (dates formatted, numbers rounded)."""
+    t = status.drop(columns=["subject_id"]).copy()
+    for col in ["last weighing", "last water", "routine (24 h)", "deadline"]:
+        t[col] = t[col].dt.strftime("%a %m-%d %H:%M")
+    return t.round(2)
+
+
+class WaterStatusTab:
+    """Mice currently on water restriction: hours since the last water and the 48 h deadline."""
+
+    title = "Water Status"
+
+    def __init__(self, app):
+        self.app = app
+        self.institute_select = pn.widgets.Select(name="Institute", options=[INSTITUTE_DEFAULT, "All"],
+                                                   value=INSTITUTE_DEFAULT, width=120)
+        self.institute_select.param.watch(lambda e: self.refresh(), "value")
         refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
         refresh_btn.on_click(lambda e: self.refresh(force=True))
         self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        self.summary = pn.pane.Markdown("")
         self.pane = make_plot_pane()
-        self.panel = pn.Column(pn.Row(refresh_btn, self.auto_refresh_cb), self.pane)
+        self.table = pn.pane.DataFrame(None, index=False, sizing_mode="stretch_width")
+        self.panel = pn.Column(pn.Row(self.institute_select, refresh_btn, self.auto_refresh_cb),
+                               self.summary, self.pane, self.table)
 
     def on_subject_changed(self):
         self.refresh()
@@ -598,11 +710,157 @@ class WaterRestrictionTab:
     def refresh(self, *_, force=False):
         if not force and not self.auto_refresh_cb.value:
             return
-        subject_id, _session = self.app.get_selected_subject_session()
-        from ndnf_pipeline.plot.behavior_plots import plot_water_restriction_overview
+        if self.app.lab is None:
+            return
+        from ndnf_pipeline.water_restriction_model import load_measurements, water_status
+        from ndnf_pipeline.plot.water_plots import plot_hours_since_water
+        subject_id, _ = self.app.get_selected_subject_session()
+        institute = None if self.institute_select.value == "All" else self.institute_select.value
 
         def work():
-            return plot_water_restriction_overview(self.app.lab, highlight_subject_id=subject_id)
+            now = pd.Timestamp.now()
+            status = water_status(load_measurements(self.app.lab), now=now, institute=institute)
+            overdue = status.loc[status["status"] == "OVERDUE", "epoch"].tolist()
+            self.summary.object = (f"**{len(status)} mice on water restriction** (now {now:%Y-%m-%d %H:%M}). "
+                                   + (f"<span style='color:red'>**OVERDUE - water immediately: {', '.join(overdue)}**</span>"
+                                      if overdue else "No mouse is overdue."))
+            self.table.object = _status_table(status)
+            highlight = [e for e in status["epoch"] if e.split()[0] == subject_id]
+            return plot_hours_since_water(status, highlight=highlight, now=now)
+
+        self.app.run_plot(work, self.pane)
+
+
+class WaterPlanTab:
+    """How much water to give: model prediction for one or more mice on water restriction."""
+
+    title = "Water Plan"
+
+    def __init__(self, app):
+        from ndnf_pipeline.water_restriction_model import MODELS
+        self.app = app
+        self.planner = None
+        self._models = MODELS
+        self._guard = _Guard()
+
+        self.institute_select = pn.widgets.Select(name="Institute", options=[INSTITUTE_DEFAULT, "All"],
+                                                   value=INSTITUTE_DEFAULT, width=180)
+        self.ended_cb = pn.widgets.Checkbox(name="Include ended WR epochs", value=False)
+        self.mouse_select = pn.widgets.MultiSelect(name="Mice (WR epochs)", options=[], size=14, width=180)
+        all_btn = pn.widgets.Button(name="All", width=70)
+        none_btn = pn.widgets.Button(name="None", width=70)
+        all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
+        none_btn.on_click(lambda e: self._select([]))
+        refit_btn = pn.widgets.Button(name="Reload data + refit", width=180)
+        refit_btn.on_click(lambda e: self.refit())
+
+        self.model_select = pn.widgets.Select(name="Model", options={v[0]: k for k, v in MODELS.items()},
+                                              value="interval", width=420)
+        self.model_info = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        self.target_input = pn.widgets.FloatInput(name="Target X (% of baseline)", value=85.0, step=1, width=170)
+        self.hours_input = pn.widgets.FloatInput(name="In Y hours (next weighing)", value=24.0, step=1, start=1, width=170)
+        self.days_input = pn.widgets.IntInput(name="Projection (days)", value=7, start=1, end=30, width=130)
+        self.water_input = pn.widgets.FloatInput(name="Daily water to project (ml, optional)", value=None, step=0.1,
+                                                 start=0, width=220)
+        self.weights_input = pn.widgets.TextInput(name="Weight now, if not yet logged (g)",
+                                                  placeholder="e.g. M033 21.4, M034 22.0", width=320)
+        self.earned_input = pn.widgets.TextInput(name="Water already earned today (ml)",
+                                                 placeholder="e.g. M033 0.6", width=320)
+        calc_btn = pn.widgets.Button(name="Calculate", button_type="primary", width=110)
+        calc_btn.on_click(lambda e: self.refresh(force=True))
+        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        for w in (self.mouse_select, self.model_select, self.target_input, self.hours_input, self.days_input,
+                  self.water_input):
+            w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
+        self.institute_select.param.watch(lambda e: self.reload_mice(), "value")
+        self.ended_cb.param.watch(lambda e: self.reload_mice(), "value")
+
+        self.notes = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        self.table = pn.pane.DataFrame(None, index=False, sizing_mode="stretch_width")
+        self.pane = make_plot_pane()
+
+        left = pn.Column(self.institute_select, self.ended_cb, self.mouse_select, pn.Row(all_btn, none_btn),
+                         refit_btn, width=200)
+        params = pn.Column(
+            pn.Row(self.model_select, self.model_info),
+            pn.Row(self.target_input, self.hours_input, self.days_input, self.water_input),
+            pn.Row(self.weights_input, self.earned_input, calc_btn, self.auto_refresh_cb),
+        )
+        self.panel = pn.Row(left, pn.Column(params, self.notes, self.table, self.pane))
+
+    def on_subject_changed(self):
+        if self.planner is None and self.app.lab is not None:
+            self.refit()
+
+    def refit(self):
+        if self.app.lab is None:
+            return
+        from ndnf_pipeline.water_restriction_model import WaterPlanner
+        self.app.status.object = "Loading water restriction data and fitting the models..."
+        try:
+            self.planner = WaterPlanner(self.app.lab)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        self.app.status.object = "Ready."
+        self.reload_mice()
+
+    def reload_mice(self):
+        if self.planner is None:
+            return
+        institute = None if self.institute_select.value == "All" else self.institute_select.value
+        epochs = self.planner.epochs(active_only=not self.ended_cb.value, institute=institute)
+        previous = [e for e in self.mouse_select.value if e in epochs]
+        subject_id, _ = self.app.get_selected_subject_session()
+        with self._guard:
+            self.mouse_select.options = epochs
+            self.mouse_select.value = previous or [e for e in epochs if e.split()[0] == subject_id][-1:]
+        self.refresh()
+
+    def _select(self, epochs):
+        with self._guard:
+            self.mouse_select.value = epochs
+        self.refresh()
+
+    def refresh(self, *_, force=False):
+        model = self.model_select.value
+        self.model_info.object = self._models[model][1]
+        if not force and not self.auto_refresh_cb.value:
+            return
+        if self.planner is None:
+            return
+        from ndnf_pipeline.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER
+        from ndnf_pipeline.plot.water_plots import plot_water_plan
+        epochs = list(self.mouse_select.value)
+        target, hours, days = self.target_input.value, self.hours_input.value, self.days_input.value
+        water = self.water_input.value
+        if None in (target, hours, days):
+            return
+        try:
+            weights = parse_per_mouse(self.weights_input.value, epochs)
+            earned = parse_per_mouse(self.earned_input.value, epochs)
+        except ValueError as exc:
+            pn.state.notifications.warning(str(exc))
+            return
+        p = self.planner
+        notes = [f"Water = everything the mouse drinks, incl. water earned in the task. "
+                 f"Mice have received up to {p.max_observed_water:.1f} ml (99th percentile); more is extrapolation. "
+                 f"Models fitted on {len(p.clean)} intervals of {p.clean['subject_id'].nunique()} mice "
+                 f"(data loaded {p.now:%m-%d %H:%M})."]
+        if hours > MAX_HOURS_WITHOUT_WATER:
+            notes.insert(0, f"<span style='color:red'>**{hours:g} h is more than the {MAX_HOURS_WITHOUT_WATER} h limit "
+                            f"without water.**</span>")
+        self.notes.object = "  \n".join(notes)
+        if epochs:
+            try:
+                self.table.object = p.plan(model, epochs, target, hours, days, weights, earned, water).round(2)
+            except Exception as exc:
+                self.app.report_error(exc)
+        else:
+            self.table.object = None
+
+        def work():
+            return plot_water_plan(p, model, epochs, target, hours, days, weights=weights, water_per_day=water)
 
         self.app.run_plot(work, self.pane)
 
@@ -1121,9 +1379,12 @@ class BehaviorGUI:
         self.subject_trend_tab = SubjectTrendTab(self)
         self.trials_per_mouse_tab = TrialsPerMouseTab(self)
         self.water_restriction_tab = WaterRestrictionTab(self)
+        self.water_status_tab = WaterStatusTab(self)
+        self.water_plan_tab = WaterPlanTab(self)
         self.video_generation_tab = VideoGenerationTab(self)
         self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
-                      self.trials_per_mouse_tab, self.water_restriction_tab, self.video_generation_tab)
+                      self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
+                      self.water_plan_tab, self.video_generation_tab)
 
         self.tabs_widget = pn.Tabs(*[(t.title, t.panel) for t in self._tabs], dynamic=False)
         # the video tab inherits its block/trial selection from Block Detail, which can change
