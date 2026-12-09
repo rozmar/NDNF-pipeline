@@ -762,15 +762,15 @@ class VideoGenerationTab(ttk.Frame):
     def on_session_changed(self):
         # sync first so _inherited_session reflects the actual session of whatever block is
         # selected in Block Detail (which may not be the app's "primary" selected session, once
-        # more than one session is selected) - reload_cameras then uses that.
+        # more than one session is selected) - and sync reloads the cameras for that session.
         self.sync_from_block_detail()
-        self.reload_cameras()
 
     def reload_cameras(self):
         subject_id = self.app.subject_var.get() or None
         session = self._inherited_session
         if session is None:
             _, session = self.app.get_selected_subject_session()
+        prev_1, prev_2 = self.camera_var.get(), self.camera_2_var.get()
         self.camera_cb["values"] = []
         self.camera_var.set("")
         self.camera_2_cb["values"] = []
@@ -787,8 +787,10 @@ class VideoGenerationTab(ttk.Frame):
         self.camera_cb["values"] = cameras
         self.camera_2_cb["values"] = cameras
         if cameras:
-            self.camera_var.set(cameras[0])
-            self.camera_2_var.set(cameras[1] if len(cameras) > 1 else cameras[0])
+            # keep the user's picks if this session has them, else fall back to defaults
+            self.camera_var.set(prev_1 if prev_1 in cameras else cameras[0])
+            self.camera_2_var.set(prev_2 if prev_2 in cameras
+                                  else (cameras[1] if len(cameras) > 1 else cameras[0]))
 
     def _on_camera2_toggle(self):
         enabled = self.use_camera_2.get()
@@ -799,6 +801,15 @@ class VideoGenerationTab(ttk.Frame):
         self.reset_crop_2_btn.config(state=state)
 
     def sync_from_block_detail(self):
+        """Re-sync block/trial range from Block Detail, then repopulate the camera dropdowns
+        for whichever session that resolved to (it can change without the app's session
+        selection changing, e.g. a block from another selected session is picked)."""
+        try:
+            self._sync_from_block_detail()
+        finally:
+            self.reload_cameras()
+
+    def _sync_from_block_detail(self):
         """Re-read the Block Detail tab's block + trial selection (none selected there = every
         trial in the block) and convert it into the block-relative trial_start/trial_end indices
         load_trial_video_data expects. The session comes from whichever (session, block) Block
