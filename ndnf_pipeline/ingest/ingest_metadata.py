@@ -45,7 +45,7 @@ def ingest_metadata(dj):
     ingest_surgeries(dj)
     ingest_death(dj)
     ingest_water_restriction(dj)
-    #ingest_environment(dj)
+    ingest_environment(dj)
 
 def ingest_experimenters(dj):
     metadata_path = dj.config['path.metadata']
