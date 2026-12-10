@@ -715,7 +715,10 @@ class WaterPlanner:
                 f'total water for {target_pct:g}% in {hours:g} h (ml)': water,
                 'already earned (ml)': already,
                 'to give (ml)': max(water - already, 0.0) if not np.isnan(water) else np.nan,
-                f'maintain weight for {hours:g} h (ml)': self.water_for_target(model, epoch, weight, weight, hours),
+                'maintain weight for 24 h (ml)': self.water_for_target(model, epoch, weight, weight, 24.0),
+                'maintain weight for 48 h (ml)': self.water_for_target(model, epoch, weight, weight, 48.0),
+                **({} if hours in (24, 48) else
+                   {f'maintain weight for {hours:g} h (ml)': self.water_for_target(model, epoch, weight, weight, hours)}),
                 f'hold at {target_pct:g}% (ml/day)': hold,
                 f'reach {target_pct:g}% in {days} days (ml/day)': catch_up,
             })
