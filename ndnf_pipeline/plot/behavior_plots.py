@@ -823,16 +823,18 @@ def plot_water_restriction_overview(lab, highlight_subject_id=None, fig_dir=None
     """
     import matplotlib.dates as mdates
 
-    mice_on_wr = lab.WaterRestriction().fetch('subject_id')
+    wr_epochs = lab.WaterRestriction().fetch('subject_id', 'water_restriction_epoch_id', 'wr_start_weight', as_dict=True)
     fig = plt.figure(figsize=(12, 8))
     ax_weight = fig.add_subplot(3, 1, 1)
     ax_water = fig.add_subplot(3, 1, 2, sharex=ax_weight)
     ax_weight_real = fig.add_subplot(3, 1, 3, sharex=ax_weight)
-    for subject_id in mice_on_wr:
-        water_restriction_log = lab.WaterRestriction().WaterRestrictionLog() & {'subject_id': subject_id}
+    for wr_epoch in wr_epochs:
+        subject_id = wr_epoch['subject_id']
+        water_restriction_log = lab.WaterRestriction().WaterRestrictionLog() & {
+            'subject_id': subject_id, 'water_restriction_epoch_id': wr_epoch['water_restriction_epoch_id']}
         if len(water_restriction_log) == 0:
             continue
-        baseline_weight = (lab.WaterRestriction() & {'subject_id': subject_id}).fetch1('wr_start_weight')
+        baseline_weight = wr_epoch['wr_start_weight']  # each epoch is relative to its own start weight
         dates = water_restriction_log.fetch('log_datetime')
         weights = np.asarray(water_restriction_log.fetch('weight'), float)
         weights_after = np.asarray(water_restriction_log.fetch('weight_after_watering'), float)

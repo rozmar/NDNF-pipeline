@@ -833,7 +833,7 @@ class WaterPlanTab(ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(all_=True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(all_=False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data + refit", command=self.refit).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.refit).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True, padx=5, pady=5)
@@ -845,6 +845,10 @@ class WaterPlanTab(ttk.Frame):
                              width=58, state="readonly")
         model.pack(side="left", padx=(4, 0))
         model.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Button(row1, text="Fit selected model + save", command=self.fit_selected).pack(side="left", padx=(8, 0))
+        self.fit_status_var = tk.StringVar(value="")
+        self.fit_status_label = ttk.Label(right, textvariable=self.fit_status_var, wraplength=1000)
+        self.fit_status_label.pack(fill="x", pady=(2, 0))
         self.model_info_var = tk.StringVar(value="")
         ttk.Label(right, textvariable=self.model_info_var, wraplength=1000, foreground="gray").pack(fill="x", pady=(2, 4))
 
@@ -879,6 +883,11 @@ class WaterPlanTab(ttk.Frame):
         self.notes_label.pack(fill="x", pady=(4, 2))
         table_frame, self.tree = _scrolled_tree(right, height=6)
         table_frame.pack(fill="x")
+        accuracy = ttk.LabelFrame(right, text="Model accuracy: next-weight error when predicting forward in time "
+                                              "(refit daily on earlier data), computed at fitting. Lower is better.")
+        accuracy.pack(side="bottom", fill="x", pady=(4, 0))
+        accuracy_frame, self.accuracy_tree = _scrolled_tree(accuracy, height=6)
+        accuracy_frame.pack(fill="x")
         self.panel = PlotPanel(right)
         self.panel.pack(fill="both", expand=True, pady=(4, 0))
 
@@ -890,7 +899,7 @@ class WaterPlanTab(ttk.Frame):
         if self.app.lab is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import WaterPlanner
-        self.app.status_var.set("Loading water restriction data and fitting the models...")
+        self.app.status_var.set("Loading water restriction data and the stored model fits...")
         self.app.update_idletasks()
         try:
             self.planner = WaterPlanner(self.app.lab)
@@ -898,7 +907,38 @@ class WaterPlanTab(ttk.Frame):
             self.app.report_error(exc)
             return
         self.app.status_var.set("Ready.")
+        self._update_accuracy()
         self.reload_mice()
+
+    def fit_selected(self):
+        """Refit the selected model on the current data, validate it and save it to DataJoint."""
+        if self.planner is None:
+            return
+        model = self._model_by_label[self.model_var.get()]
+        self.app.status_var.set(f"Fitting and validating '{model}' (up to ~20 s)...")
+        self.app.update_idletasks()
+        try:
+            self.planner.fit_and_store(model)
+        except Exception as exc:
+            self.app.report_error(exc)
+            self.app.status_var.set("Fit failed - see error dialog.")
+            return
+        self.app.status_var.set(f"Saved a new fit of '{model}' to DataJoint.")
+        self._update_accuracy()
+        self.refresh(force=True)
+
+    def _update_accuracy(self):
+        if self.planner is not None:
+            _fill_tree(self.accuracy_tree, self.planner.accuracy_table().drop(columns="key").round(3))
+
+    def _update_fit_status(self, model):
+        if self.planner is None:
+            self.fit_status_var.set("")
+            return
+        age, text = self.planner.staleness(model)
+        self.fit_status_var.set(f"Model fit: {text}")
+        self.fit_status_label.configure(
+            foreground="gray" if age != age else "green" if age < 3 else "darkorange" if age < 14 else "red")
 
     def reload_mice(self):
         if self.planner is None:
@@ -932,7 +972,7 @@ class WaterPlanTab(ttk.Frame):
             return
         if self.planner is None:
             return
-        from ndnf_pipeline.utils.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER
+        from ndnf_pipeline.utils.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER, ENV_MODEL_TERMS
         from ndnf_pipeline.plot.water_plots import plot_water_plan
         epochs = self.get_selected_mice()
         try:
@@ -944,10 +984,12 @@ class WaterPlanTab(ttk.Frame):
             messagebox.showwarning("Water Plan", str(exc))
             return
         p = self.planner
+        self._update_fit_status(model)
         notes = [f"Water = everything the mouse drinks, incl. water earned in the task. "
                  f"Mice have received up to {p.max_observed_water:.1f} ml (99th percentile); more is extrapolation. "
-                 f"Models fitted on {len(p.clean)} intervals of {p.clean['subject_id'].nunique()} mice "
-                 f"(data loaded {p.now:%m-%d %H:%M})."]
+                 f"Weighings loaded {p.now:%m-%d %H:%M}."]
+        if model in ENV_MODEL_TERMS:
+            notes.append(p.env_note)
         over_limit = hours > MAX_HOURS_WITHOUT_WATER
         if over_limit:
             notes.insert(0, f"{hours:g} h is more than the {MAX_HOURS_WITHOUT_WATER} h limit without water!")

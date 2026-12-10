@@ -1,7 +1,12 @@
 """Water restriction: who needs water when, models of the weight change, and how much water to give.
 
 Ported from Notebooks/water_restriction.ipynb (sections 0, 1, 3, 5, 8 and 9), where the choices are
-explained and validated. Used by the GUIs (Water Status / Water Plan tabs).
+explained and validated (sections 13-14: model accuracy and environment). Used by the GUIs (Water Status /
+Water Plan tabs).
+
+Fitted models are stored in behavior_analysis.WaterModelFit (one row per fit: model, formula, settings,
+training intervals, parameters, forward-in-time accuracy, code version). WaterPlanner uses the latest stored
+fit of each model; WaterPlanner.fit_and_store refits a model on the current data and saves it.
 
 Quantities (one row per weighing, t = this weighing, t+1 = the next one):
     weight         weight at t, before watering
@@ -14,6 +19,7 @@ Quantities (one row per weighing, t = this weighing, t+1 = the next one):
 Water plan: next weight = weight + water - predicted loss(water, weight, hours, ...); the amount of
 water is solved from that. 'water' is everything the mouse drinks, incl. water earned in the task.
 """
+import re
 import warnings
 
 import numpy as np
@@ -31,6 +37,16 @@ OUTLIER_Z, GAIN_G, SPIKE_G = 4, 0.5, 1.0  # outlier rules, see flag_outliers
 MIN_LONG_INTERVALS = 2            # epochs need this many intervals > 36 h for their own hourly rate
 MAX_WATER_ML = 8.0                # amounts are searched in 0..MAX_WATER_ML
 
+# environment (holding-room sensors, notebook section 14)
+ENV_LOCAL_TZ = 'Europe/Budapest'  # sensor readings are stored as UTC, weighings in local time
+LIGHTS_ON_LUX = 100               # an hour counts as 'lights on' above this average
+MIN_ENV_COVERAGE = 0.8            # an interval needs sensor data for this share of its hours
+ENV_FORECAST_H = 24               # forecast for the coming interval = mean of the last 24 h of readings
+ENV_STALE_H = 48                  # readings older than this are not used as forecast (average conditions instead)
+MIN_ENV_INTERVALS = 50            # environment corrections need this many intervals with sensor data
+ENV_FEATURES = ['holding_temp', 'holding_rh', 'light_frac', 'offschedule_h']
+ENV_MODEL_TERMS = {'interval_rh': ['holding_rh'], 'interval_env': ENV_FEATURES}
+
 STATUS_COLORS = {'OVERDUE': '#ff9999', 'DUE SOON': '#ffcc80', 'water today': '#fff3b0', 'ok': '#c8e6c9'}
 
 # model key -> (label, description)
@@ -46,6 +62,14 @@ MODELS = {
                'One fit for all mice, no mouse-specific terms.'),
     'past_mean': ("Mouse's past mean loss",
                   "The mouse's mean loss per 24 h so far, scaled to the hours; ignores the amount of water."),
+    'interval_rh': ('Mixed model + holding-room humidity',
+                    'The recommended model plus a correction for the holding-room humidity (higher humidity = '
+                    'less loss), fitted on the intervals with sensor data (notebook section 14). The coming '
+                    'interval uses the mean humidity of the last 24 h, or average conditions if the sensor '
+                    'data are older than 2 days.'),
+    'interval_env': ('Mixed model + holding-room humidity, temperature, light',
+                     'As above, with the holding-room temperature, the share of the interval with lights on and '
+                     'off-schedule light hours as well.'),
 }
 
 
@@ -176,63 +200,379 @@ def predict_mixed(result, data):
 
 
 # ---------------------------------------------------------------------------
+# environment
+# ---------------------------------------------------------------------------
+
+def sensor_location(placement):
+    """'holding room', 'behavior room', 'box <rig>' or 'other', from a row of EnvSensor.EnvSensorPlacement."""
+    description = str(placement['location_description']).lower()
+    if isinstance(placement['rig'], str) and placement['rig']:
+        return f"box {placement['rig']}"
+    if 'holding' in description:
+        return 'holding room'
+    if 'behavior room' in description or 'behaviour room' in description:
+        return 'behavior room'
+    return 'other'
+
+
+def standard_hour(index):
+    """Hour of day in standard time (UTC+1, no summer time) for a local-time index: the holding-room light
+    timer keeps standard time, so in local time its schedule moves by an hour at the summer-time switches."""
+    aware = pd.DatetimeIndex(index).tz_localize(ENV_LOCAL_TZ, ambiguous=True, nonexistent='shift_forward')
+    return aware.tz_convert('Etc/GMT-1').hour
+
+
+def load_environment(environment, location='holding room'):
+    """Hourly conditions at `location` in local time: temperature, humidity, the share of the hour with the
+    lights on, and whether the light differed from the usual schedule (1 = off-schedule; the schedule is taken
+    per hour of standard time, see standard_hour).
+
+    Each reading is assigned to the sensor's placement at that time; readings before a sensor's first
+    placement go to that first placement (some placement dates are typos in the future).
+    """
+    columns = ['holding_temp', 'holding_rh', 'light_on', 'off_schedule']
+    raw = (environment.EnvSensorRecording.Channel
+           & [{'channel_name': c} for c in ('Temperature', 'Humidity', 'Light')]).fetch(format='frame').reset_index()
+    placements = environment.EnvSensor.EnvSensorPlacement.fetch(format='frame').reset_index()
+    if not len(raw) or not len(placements):
+        return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([]))
+    placements['location'] = placements.apply(sensor_location, axis=1)
+    placements['placement_date'] = pd.to_datetime(placements['placement_date']).astype('datetime64[ns]')
+    raw['local_time'] = (pd.to_datetime(raw['recording_datetime']).dt.tz_localize('UTC')
+                         .dt.tz_convert(ENV_LOCAL_TZ).dt.tz_localize(None).astype('datetime64[ns]'))
+    located = []
+    for sensor, g in raw.groupby('sensor_id'):
+        p = placements[placements['sensor_id'] == sensor].sort_values('placement_date')
+        if not len(p):
+            continue
+        g = g.sort_values('local_time')
+        loc = pd.merge_asof(g[['local_time']], p[['placement_date', 'location']], left_on='local_time',
+                            right_on='placement_date', direction='backward')['location']
+        located.append(g.assign(location=loc.fillna(p['location'].iloc[0]).to_numpy()))
+    raw = pd.concat(located) if located else raw.assign(location=[])
+    here = raw[raw['location'] == location]
+    if not len(here):
+        return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([]))
+    hourly = (here.pivot_table(index='local_time', columns='channel_name', values='value_avg', aggfunc='mean')
+              .reindex(columns=['Temperature', 'Humidity', 'Light']).asfreq('h'))
+    light = hourly['Light']
+    on_level = light[light > LIGHTS_ON_LUX].median()
+    light_on = (light / on_level).clip(0, 1) if np.isfinite(on_level) else light * np.nan
+    hour = standard_hour(light_on.index)
+    usual = light_on.groupby(hour).median().round()
+    off = ((light_on - hour.map(usual).to_numpy()).abs() > 0.5).astype(float).where(light_on.notna())
+    return pd.DataFrame({'holding_temp': hourly['Temperature'], 'holding_rh': hourly['Humidity'],
+                         'light_on': light_on, 'off_schedule': off})
+
+
+def add_environment_features(intervals, env):
+    """Mean holding-room conditions over each interval [log_datetime, t_next): holding_temp, holding_rh,
+    light_frac (share of the hours with lights on) and offschedule_h (hours of off-schedule light).
+    NaN where the sensors cover less than MIN_ENV_COVERAGE of the interval."""
+    d = intervals.copy()
+    for col in ENV_FEATURES:
+        d[col] = np.nan
+    if env is None or not len(env) or 't_next' not in d:
+        return d
+    ok = d['t_next'].notna().to_numpy()
+    start = d.loc[ok, 'log_datetime'].dt.floor('h')
+    end = d.loc[ok, 't_next'].dt.floor('h')
+    i0, i1 = env.index.searchsorted(start), env.index.searchsorted(end)
+    n_hours = np.maximum(((end - start).dt.total_seconds() / 3600).to_numpy(), 1)
+    for source, target in [('holding_temp', 'holding_temp'), ('holding_rh', 'holding_rh'),
+                           ('light_on', 'light_frac'), ('off_schedule', 'offschedule_frac')]:
+        v = env[source].to_numpy(dtype=float)
+        have = ~np.isnan(v)
+        csum = np.concatenate([[0.0], np.cumsum(np.where(have, v, 0.0))])
+        cnt = np.concatenate([[0], np.cumsum(have)])
+        n = cnt[i1] - cnt[i0]
+        mean = np.where(n > 0, (csum[i1] - csum[i0]) / np.maximum(n, 1), np.nan)
+        d.loc[ok, target] = np.where(n / n_hours >= MIN_ENV_COVERAGE, mean, np.nan)
+    d['offschedule_h'] = d.pop('offschedule_frac') * d['elapsed_h']
+    return d
+
+
+# ---------------------------------------------------------------------------
 # planner
 # ---------------------------------------------------------------------------
 
+def model_settings():
+    """The constants a fit depends on, stored with every fit."""
+    return {'MIN_INTERVAL_H': MIN_INTERVAL_H, 'MAX_INTERVAL_H': MAX_INTERVAL_H, 'ACUTE_DAYS': ACUTE_DAYS,
+            'OUTLIER_Z': OUTLIER_Z, 'GAIN_G': GAIN_G, 'SPIKE_G': SPIKE_G, 'MIN_LONG_INTERVALS': MIN_LONG_INTERVALS,
+            'MODEL_TERMS': list(MODEL_TERMS), 'MIN_ENV_COVERAGE': MIN_ENV_COVERAGE, 'LIGHTS_ON_LUX': LIGHTS_ON_LUX,
+            'MIN_ENV_INTERVALS': MIN_ENV_INTERVALS, 'ENV_MODEL_TERMS': {k: list(v) for k, v in ENV_MODEL_TERMS.items()}}
+
+
+# --- model states: plain dicts (numbers, strings) from which predictions are computed; storable in DataJoint ---
+
+def _mixed_state(formula, data):
+    """Fit a mixed model (random intercept per mouse) and keep what prediction needs."""
+    res = fit_mixed(formula, data)
+    terms = re.findall(r'standardize\((\w+)\)', formula)
+    return {'formula': formula,
+            'fixed': {k: float(v) for k, v in res.fe_params.items()},
+            'random': {str(s): float(r.iloc[0]) for s, r in res.random_effects.items()},
+            # patsy's standardize() uses the mean and the SD (ddof=0) of the fitting data
+            'scales': {t: [float(data[t].mean()), float(data[t].std(ddof=0))] for t in terms},
+            'mouse_var': float(res.cov_re.iloc[0, 0]), 'residual_var': float(res.scale)}
+
+
+def _design_column(name, rows, scales):
+    if name == 'Intercept':
+        return np.ones(len(rows))
+    if name.startswith('standardize('):
+        term = name[len('standardize('):-1]
+        mean, sd = scales[term]
+        return (rows[term].to_numpy(dtype=float) - mean) / sd
+    if name.startswith('C('):   # treatment-coded level, e.g. "C(sex)[T.M]"
+        column = re.match(r'C\((\w+)', name).group(1)
+        level = name[name.rindex('[T.') + 3:-1]
+        return (rows[column].astype(str) == level).to_numpy(dtype=float)
+    return rows[name].to_numpy(dtype=float)
+
+
+def _mixed_predict(mixed, rows):
+    """Fixed effects + the mouse's random intercept (0 for mice not in the fit)."""
+    pred = np.zeros(len(rows))
+    for name, coef in mixed['fixed'].items():
+        pred += coef * _design_column(name, rows, mixed['scales'])
+    return pred + rows['subject_id'].map(mixed['random']).fillna(0.0).to_numpy(dtype=float)
+
+
+def _hourly_rates(clean):
+    """Per-epoch loss per hour, shrunk toward the population (empirical Bayes; notebook section 8.3)."""
+    pop_rate = float(smf.ols('loss_g ~ intake + elapsed_h', clean).fit().params['elapsed_h'])
+    rates = {}
+    for epoch, g in clean.groupby('epoch'):
+        if (g['elapsed_h'] > 36).sum() >= MIN_LONG_INTERVALS and len(g) >= 8:
+            fit = smf.ols('loss_g ~ intake + elapsed_h', g).fit()
+            rates[epoch] = (fit.params['elapsed_h'], fit.bse['elapsed_h'])
+    rates = pd.DataFrame(rates, index=['rate', 'se']).T
+    if len(rates) < 2:
+        return {}, pop_rate
+    between_var = max(rates['rate'].var() - (rates['se'] ** 2).mean(), 1e-6)
+    w = between_var / (between_var + rates['se'] ** 2)
+    return {e: float(r) for e, r in (w * rates['rate'] + (1 - w) * pop_rate).items()}, pop_rate
+
+
+def fit_model_state(model, clean):
+    """Fit `model` on the clean intervals. Returns (state, training intervals actually used)."""
+    if model not in MODELS:
+        raise ValueError(f'unknown model {model!r}; choose from {list(MODELS)}')
+    sex_levels = sorted(clean['sex'].unique())
+    genotype_levels = sorted(clean['genotype'].unique())
+    genotype_ref = clean['genotype'].value_counts().index[0]
+    state = {'model': model, 'sex_levels': sex_levels, 'genotype_levels': genotype_levels, 'genotype_ref': genotype_ref,
+             'term_medians': {k: float(v) for k, v in clean[MODEL_TERMS].median().items()},
+             'max_observed_water': float(clean['intake'].quantile(0.99))}
+    categorical = ((['C(sex)'] if len(sex_levels) > 1 else [])
+                   + ([f"C(genotype, Treatment(reference='{genotype_ref}'))"] if len(genotype_levels) > 1 else []))
+    rest = ' + '.join([f'standardize({t})' for t in MODEL_TERMS if t != 'elapsed_h'] + categorical)
+    used = clean
+    if model == 'interval' or model in ENV_MODEL_TERMS:
+        state['rates'], state['pop_rate'] = _hourly_rates(clean)
+        formula, state['env_terms'] = f'loss_g ~ elapsed_h + {rest}', []
+        if model in ENV_MODEL_TERMS:
+            x = clean.dropna(subset=ENV_MODEL_TERMS[model])
+            terms = [t for t in ENV_MODEL_TERMS[model] if x[t].std() > 0]
+            if len(x) >= MIN_ENV_INTERVALS and x['subject_id'].nunique() >= 3 and terms:
+                used, state['env_terms'] = x, terms
+                state['env_means'] = {t: float(x[t].mean()) for t in terms}
+                formula += ''.join(f' + standardize({t})' for t in terms)
+            else:
+                state['note'] = 'too few intervals with sensor data: equals the recommended model'
+        state['mixed'] = _mixed_state(formula, used)
+    elif model == 'loss24':
+        state['mixed'] = _mixed_state('loss_24h ~ ' + ' + '.join([f'standardize({t})' for t in MODEL_TERMS] + categorical), clean)
+    elif model == 'pooled':
+        state['pooled'] = {k: float(v) for k, v in smf.ols('loss_g ~ intake + elapsed_h', clean).fit().params.items()}
+    elif model == 'past_mean':
+        state['past_mean_loss'] = {e: float(v) for e, v in clean.groupby('epoch')['loss_24h'].mean().items()}
+        state['pop_mean_loss'] = float(clean['loss_24h'].mean())
+    return state, used
+
+
+def predict_state(state, rows):
+    """Weight lost (g) from watering to the next weighing, for interval rows with all predictor columns."""
+    rows = rows.copy()
+    rows.loc[~rows['sex'].isin(state['sex_levels']), 'sex'] = state['sex_levels'][0]
+    rows.loc[~rows['genotype'].isin(state['genotype_levels']), 'genotype'] = state['genotype_ref']
+    hours = rows['elapsed_h'].to_numpy(dtype=float)
+    if 'rates' in state:                     # interval models: fitted at 24 h + the mouse's hourly rate
+        at24 = rows.assign(elapsed_h=24.0)
+        for t in state['env_terms']:         # missing environment = the fit's average conditions
+            at24[t] = at24[t].fillna(state['env_means'][t])
+        rate = rows['epoch'].map(state['rates']).fillna(state['pop_rate']).to_numpy(dtype=float)
+        return _mixed_predict(state['mixed'], at24) + rate * (hours - 24)
+    if 'mixed' in state:                     # loss per 24 h
+        return _mixed_predict(state['mixed'], rows) * hours / 24
+    if 'pooled' in state:
+        p = state['pooled']
+        return p['Intercept'] + p['intake'] * rows['intake'].to_numpy(dtype=float) + p['elapsed_h'] * hours
+    return rows['epoch'].map(state['past_mean_loss']).fillna(state['pop_mean_loss']).to_numpy(dtype=float) * hours / 24
+
+
+def _training_keys(used):
+    return {'subject_id': used['subject_id'].astype(str).tolist(),
+            'water_restriction_epoch_id': used['water_restriction_epoch_id'].astype(str).tolist(),
+            'log_datetime': used['log_datetime'].dt.strftime('%Y-%m-%d %H:%M:%S').tolist()}
+
+
+def _accuracy_summary(pred, model):
+    err = pred[model] - pred['weight_next']
+    with_env = pred[ENV_FEATURES].notna().all(axis=1)
+    return {'intervals': int(err.notna().sum()), 'MAE (g)': float(err.abs().mean()),
+            'MAE (% baseline)': float((100 * err.abs() / pred['wr_start_weight']).mean()),
+            'RMSE (g)': float(np.sqrt((err ** 2).mean())), 'bias (g)': float(err.mean()),
+            'MAE, intervals with sensor data (g)': float(err[with_env].abs().mean()),
+            'intervals with sensor data': int(with_env.sum())}
+
+
 class WaterPlanner:
-    """Fits the weight-change models on every WR epoch and answers 'how much water?' questions.
+    """Water restriction models and 'how much water?' questions.
 
     planner = WaterPlanner(lab)
     planner.predict_next('interval', 'M033 WR01', weight=21.3, water=1.0, hours=24)
     planner.water_for_target('interval', 'M033 WR01', weight=21.3, target_weight=20.0, hours=24)
+    planner.fit_and_store('interval')   # refit on the current data, validate, save to DataJoint
+    planner.evaluate()                  # forward-in-time accuracy of every model (about a minute)
+
+    The weighings are always loaded fresh. The model parameters are the latest fit stored in
+    behavior_analysis.WaterModelFit, if there is one (use_stored=True); otherwise the model is fitted on the
+    current data, in memory only, until fit_and_store saves it.
     """
 
-    def __init__(self, lab, now=None):
+    def __init__(self, lab, now=None, environment=None, use_stored=True):
         self.now = pd.Timestamp.now() if now is None else now
         self.meas = load_measurements(lab)
-        self.feat = add_interval_features(self.meas)
-        self._fit()
-
-    # --- fitting ---
-    def _fit(self):
-        feat = self.feat
-        iv = feat[feat['elapsed_h'].between(MIN_INTERVAL_H, MAX_INTERVAL_H) & (feat['days_on_wr'] >= ACUTE_DAYS)]
+        self.env, self.env_error = None, None
+        try:
+            if environment is None:
+                from ndnf_pipeline import environment
+            self.env = load_environment(environment)
+        except Exception as exc:          # no environment schema / no access: the models without it still work
+            self.env_error = str(exc)
+        self.feat = add_environment_features(add_interval_features(self.meas), self.env)
+        iv = self.feat[self.feat['elapsed_h'].between(MIN_INTERVAL_H, MAX_INTERVAL_H)
+                       & (self.feat['days_on_wr'] >= ACUTE_DAYS)]
         iv = iv[iv['loss_24h'].notna()].dropna(subset=MODEL_TERMS)
-        self.intervals = flag_outliers(feat, iv)
-        clean = self.intervals[~self.intervals['outlier']].copy()
-        self.clean = clean
-        self.term_medians = clean[MODEL_TERMS].median()
-        self.max_observed_water = float(clean['intake'].quantile(0.99))
+        self.intervals = flag_outliers(self.feat, iv)
+        self.clean = self.intervals[~self.intervals['outlier']].copy()
+        self.max_observed_water = float(self.clean['intake'].quantile(0.99))
+        self.term_medians = self.clean[MODEL_TERMS].median()
+        self.accuracy, self.accuracy_predictions = None, None
+        self.env_forecast, self.env_note = self._env_forecast()
 
-        self.sex_levels = sorted(clean['sex'].unique())
-        self.genotype_levels = sorted(clean['genotype'].unique())
-        self.genotype_ref = clean['genotype'].value_counts().index[0]
-        categorical = ((['C(sex)'] if len(self.sex_levels) > 1 else [])
-                       + ([f"C(genotype, Treatment(reference='{self.genotype_ref}'))"] if len(self.genotype_levels) > 1 else []))
-        rest = ' + '.join([f'standardize({t})' for t in MODEL_TERMS if t != 'elapsed_h'] + categorical)
-        self.formulas = {
-            'interval': f'loss_g ~ elapsed_h + {rest}',
-            'loss24': 'loss_24h ~ ' + ' + '.join([f'standardize({t})' for t in MODEL_TERMS] + categorical),
-        }
-        self.mixed = {k: fit_mixed(f, clean) for k, f in self.formulas.items()}
+        self.fit_table, self.store_error = None, None
+        try:
+            from ndnf_pipeline import behavior_analysis
+            self.fit_table = behavior_analysis.WaterModelFit
+        except Exception as exc:
+            self.store_error = str(exc)
+        self.states, self.fit_info = {}, {}
+        if use_stored and self.fit_table is not None:
+            self._load_stored()
+        for model in MODELS:                  # anything not stored yet: fit now, in memory
+            if model not in self.states:
+                self._fit_now(model)
 
-        # pooled linear model and the per-epoch hourly rate, shrunk toward the population (empirical Bayes)
-        self.pooled = smf.ols('loss_g ~ intake + elapsed_h', clean).fit()
-        self.pop_rate = float(self.pooled.params['elapsed_h'])
-        rates = {}
-        for epoch, g in clean.groupby('epoch'):
-            if (g['elapsed_h'] > 36).sum() >= MIN_LONG_INTERVALS and len(g) >= 8:
-                fit = smf.ols('loss_g ~ intake + elapsed_h', g).fit()
-                rates[epoch] = (fit.params['elapsed_h'], fit.bse['elapsed_h'])
-        rates = pd.DataFrame(rates, index=['rate', 'se']).T
-        if len(rates) > 1:
-            between_var = max(rates['rate'].var() - (rates['se'] ** 2).mean(), 1e-6)
-            w = between_var / (between_var + rates['se'] ** 2)
-            self.rates = (w * rates['rate'] + (1 - w) * self.pop_rate).to_dict()
+    # --- fitting and storage ---
+    def _fit_now(self, model):
+        state, used = fit_model_state(model, self.clean)
+        self.states[model] = state
+        self.fit_info[model] = {'source': 'fitted now, not saved', 'fit_datetime': self.now,
+                                'data_until': used['t_next'].max(), 'n_intervals': len(used),
+                                'n_mice': used['subject_id'].nunique(), 'accuracy': None}
+        return state, used
+
+    def _load_stored(self):
+        keys = pd.DataFrame(self.fit_table.fetch('water_model', 'fit_datetime', as_dict=True),
+                            columns=['water_model', 'fit_datetime'])
+        for model, g in keys.groupby('water_model'):
+            if model not in MODELS:
+                continue
+            key = {'water_model': model, 'fit_datetime': g['fit_datetime'].max()}
+            row = (self.fit_table & key).proj('data_until', 'n_intervals', 'n_mice', 'parameters', 'accuracy').fetch1()
+            row.pop('water_model')
+            self.states[model] = row.pop('parameters')
+            self.fit_info[model] = {'source': 'DataJoint', **row,
+                                    'fit_datetime': pd.Timestamp(row['fit_datetime']),
+                                    'data_until': pd.Timestamp(row['data_until'])}
+
+    def fit_and_store(self, model, evaluate=True, freq='D'):
+        """Refit `model` on the current data, validate it forward in time (if evaluate) and save the fit as a
+        new row of behavior_analysis.WaterModelFit (with the code version in analysis_log.ExecutionLog)."""
+        state, used = self._fit_now(model)
+        accuracy = None
+        if evaluate:
+            accuracy = _accuracy_summary(self._forward_predictions([model], freq), model)
+            accuracy['refit'] = {'D': 'daily', 'W': 'weekly'}.get(freq, freq)
+            self.fit_info[model]['accuracy'] = accuracy
+        if self.fit_table is None:
+            raise RuntimeError(f'cannot save the fit: behavior_analysis is not available ({self.store_error})')
+        execution_log_id = None
+        try:
+            from ndnf_pipeline import analysis_log
+            execution_log_id = analysis_log.log_execution(f'water_restriction_model.fit_and_store({model!r})')
+        except Exception as exc:
+            warnings.warn(f'execution not logged: {exc}')
+        fitted = pd.Timestamp.now().floor('s')
+        self.fit_table.insert1({
+            'water_model': model, 'fit_datetime': fitted.to_pydatetime(),
+            'model_label': MODELS[model][0], 'model_description': MODELS[model][1][:2000],
+            'formula': state.get('mixed', {}).get('formula', ''), 'settings': model_settings(),
+            'data_until': used['t_next'].max().to_pydatetime(), 'n_intervals': len(used),
+            'n_mice': int(used['subject_id'].nunique()), 'training_intervals': _training_keys(used),
+            'parameters': state, 'accuracy': accuracy, 'execution_log_id': execution_log_id})
+        self.fit_info[model].update(source='DataJoint', fit_datetime=fitted)
+        return self.fit_info[model]
+
+    def staleness(self, model):
+        """(age in days, one-line description) of the model's fit, relative to the current data."""
+        info = self.fit_info[model]
+        age_days = (self.now - info['fit_datetime']).total_seconds() / 86400
+        newer = self.clean[self.clean['t_next'] > info['data_until']]
+        fitted_mice = set(self.states[model].get('mixed', {}).get('random', {}))
+        active = {e.split()[0] for e in self.epochs()}
+        missing = sorted(active - fitted_mice) if fitted_mice else []
+        if info['source'] != 'DataJoint':
+            text = f"fitted now on {info['n_intervals']} intervals (not saved)"
         else:
-            self.rates = {}
-        self.past_mean_loss = clean.groupby('epoch')['loss_24h'].mean().to_dict()
-        self.pop_mean_loss = float(clean['loss_24h'].mean())
+            age = f'{age_days:.0f} days old' if age_days >= 1 else f'{age_days * 24:.0f} h old'
+            text = (f"{age} (fitted {info['fit_datetime']:%Y-%m-%d %H:%M} on {info['n_intervals']} intervals of "
+                    f"{info['n_mice']} mice, data until {info['data_until']:%m-%d})")
+        text += f'; {len(newer)} newer intervals'
+        if missing:
+            text += f"; active mice without own terms: {', '.join(missing)}"
+        return age_days if info['source'] == 'DataJoint' else np.nan, text
+
+    def accuracy_table(self):
+        """Forward-validated accuracy of every model, as stored with its fit (NaN where not evaluated)."""
+        rows = []
+        for model, (label, _) in MODELS.items():
+            info = self.fit_info.get(model, {})
+            acc = info.get('accuracy') or {}
+            rows.append({'model': label, 'key': model,
+                         'fitted': info['fit_datetime'].strftime('%Y-%m-%d') if info.get('source') == 'DataJoint' else 'not saved',
+                         **{k: acc.get(k, np.nan) for k in ['MAE (g)', 'MAE (% baseline)', 'bias (g)', 'intervals']}})
+        return pd.DataFrame(rows)
+
+    def _env_forecast(self):
+        """Environment values for the coming interval, and a note on what they are based on."""
+        env = None if self.env is None else self.env.dropna(how='all')
+        if env is None or not len(env):
+            return {}, f"No holding-room sensor data{f' ({self.env_error})' if self.env_error else ''}: the environment models assume average conditions."
+        last = env.index.max()
+        age_h = (self.now - last).total_seconds() / 3600
+        if age_h > ENV_STALE_H:
+            return {}, (f'Latest holding-room reading {last:%Y-%m-%d %H:%M} ({age_h / 24:.0f} days ago): the environment '
+                        f'models assume average conditions.')
+        recent = env.loc[last - pd.Timedelta(hours=ENV_FORECAST_H - 1):last]
+        forecast = {'holding_temp': recent['holding_temp'].mean(), 'holding_rh': recent['holding_rh'].mean(),
+                    'light_frac': self.env['light_on'].iloc[-24 * 7:].mean(), 'offschedule_h': 0.0}
+        return forecast, (f"Holding room, last {ENV_FORECAST_H} h (until {last:%m-%d %H:%M}): "
+                          f"{forecast['holding_temp']:.1f} °C, {forecast['holding_rh']:.0f} % humidity.")
 
     # --- inputs ---
     def epochs(self, active_only=True, institute=None):
@@ -259,27 +599,53 @@ class WaterPlanner:
         row['days_on_wr'] = row['days_on_wr'] + days_ahead
         if prev_change_24h is not None:
             row['prev_change_24h'] = prev_change_24h
-        if row['sex'].iloc[0] not in self.sex_levels:
-            row['sex'] = self.sex_levels[0]
-        if row['genotype'].iloc[0] not in self.genotype_levels:
-            row['genotype'] = self.genotype_ref
+        for col in ENV_FEATURES:            # NaN = average conditions (no correction)
+            row[col] = self.env_forecast.get(col, np.nan)
         return row
 
     # --- predictions ---
+    def predict_loss_rows(self, model, rows):
+        """Weight lost (g) from watering to the next weighing, for interval rows with all predictor columns."""
+        if model not in self.states:
+            raise ValueError(f'unknown model {model!r}; choose from {list(MODELS)}')
+        return predict_state(self.states[model], rows)
+
     def predict_loss(self, model, epoch, weight, water, hours, **row_kwargs):
         """Weight lost (g) between watering and the next weighing `hours` later."""
-        if model == 'interval':
-            row = self._row(epoch, weight, water, 24.0, **row_kwargs)
-            return float(predict_mixed(self.mixed['interval'], row)[0]) + self.rates.get(epoch, self.pop_rate) * (hours - 24)
-        if model == 'loss24':
-            row = self._row(epoch, weight, water, hours, **row_kwargs)
-            return float(predict_mixed(self.mixed['loss24'], row)[0]) * hours / 24
-        if model == 'pooled':
-            p = self.pooled.params
-            return float(p['Intercept'] + p['intake'] * water + p['elapsed_h'] * hours)
-        if model == 'past_mean':
-            return self.past_mean_loss.get(epoch, self.pop_mean_loss) * hours / 24
-        raise ValueError(f'unknown model {model!r}; choose from {list(MODELS)}')
+        return float(self.predict_loss_rows(model, self._row(epoch, weight, water, hours, **row_kwargs))[0])
+
+    # --- how good is each model? ---
+    def _forward_predictions(self, models, freq='D', min_train=30, min_mice=3):
+        """Every `freq` period, fit the models on the clean intervals that had ended before the period started,
+        then predict the period's clean intervals (next weight, g)."""
+        clean = self.clean
+        period_start = clean['log_datetime'].dt.to_period(freq).dt.start_time
+        out = []
+        for start, test in clean.groupby(period_start):
+            train = clean[clean['t_next'] <= start]
+            if len(train) < min_train or train['subject_id'].nunique() < min_mice:
+                continue
+            pred = test[['epoch', 'log_datetime', 'weight_after_watering', 'weight_next', 'wr_start_weight']
+                        + ENV_FEATURES].copy()
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                for m in models:
+                    state, _ = fit_model_state(m, train)
+                    pred[m] = test['weight_after_watering'].to_numpy() - predict_state(state, test)
+            out.append(pred)
+        if not out:
+            raise ValueError('not enough data for a forward validation')
+        return pd.concat(out)
+
+    def evaluate(self, models=None, freq='D'):
+        """Forward-in-time validation of `models` (default all). One row per model, best first; also stored as
+        self.accuracy, the predictions as self.accuracy_predictions. Nothing is saved to DataJoint."""
+        models = list(MODELS) if models is None else models
+        pred = self._forward_predictions(models, freq)
+        self.accuracy = (pd.DataFrame([{'model': MODELS[m][0], 'key': m, **_accuracy_summary(pred, m)} for m in models])
+                         .sort_values('MAE (g)').reset_index(drop=True))
+        self.accuracy_predictions = pred
+        return self.accuracy
 
     def predict_next(self, model, epoch, weight, water, hours=24.0, **row_kwargs):
         """Expected weight (g) at the next weighing, `hours` after giving `water` ml to a mouse of `weight` g."""

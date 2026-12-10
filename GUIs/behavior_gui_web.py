@@ -751,12 +751,16 @@ class WaterPlanTab:
         none_btn = pn.widgets.Button(name="None", width=70)
         all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
         none_btn.on_click(lambda e: self._select([]))
-        refit_btn = pn.widgets.Button(name="Reload data + refit", width=180)
+        refit_btn = pn.widgets.Button(name="Reload data", width=180)
         refit_btn.on_click(lambda e: self.refit())
 
         self.model_select = pn.widgets.Select(name="Model", options={v[0]: k for k, v in MODELS.items()},
                                               value="interval", width=420)
         self.model_info = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        self.fit_status = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        fit_btn = pn.widgets.Button(name="Fit selected model + save", width=200)
+        fit_btn.on_click(lambda e: self.fit_selected())
+        self.accuracy_table = pn.pane.DataFrame(None, index=False, sizing_mode="stretch_width")
         self.target_input = pn.widgets.FloatInput(name="Target X (% of baseline)", value=85.0, step=1, width=170)
         self.hours_input = pn.widgets.FloatInput(name="In Y hours (next weighing)", value=24.0, step=1, start=1, width=170)
         self.days_input = pn.widgets.IntInput(name="Projection (days)", value=7, start=1, end=30, width=130)
@@ -783,10 +787,16 @@ class WaterPlanTab:
                          refit_btn, width=200)
         params = pn.Column(
             pn.Row(self.model_select, self.model_info),
+            pn.Row(fit_btn, self.fit_status),
             pn.Row(self.target_input, self.hours_input, self.days_input, self.water_input),
             pn.Row(self.weights_input, self.earned_input, calc_btn, self.auto_refresh_cb),
         )
-        self.panel = pn.Row(left, pn.Column(params, self.notes, self.table, self.pane))
+        accuracy = pn.Card(
+            pn.pane.Markdown("Next-weight error when each model predicts forward in time (refit every day on "
+                             "the earlier data only), computed when the model was fitted. Lower is better.",
+                             styles={"font-size": "0.85em"}),
+            self.accuracy_table, title="Model accuracy", collapsed=False, sizing_mode="stretch_width")
+        self.panel = pn.Row(left, pn.Column(params, self.notes, self.table, self.pane, accuracy))
 
     def on_subject_changed(self):
         if self.planner is None and self.app.lab is not None:
@@ -796,14 +806,43 @@ class WaterPlanTab:
         if self.app.lab is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import WaterPlanner
-        self.app.status.object = "Loading water restriction data and fitting the models..."
+        self.app.status.object = "Loading water restriction data and the stored model fits..."
         try:
             self.planner = WaterPlanner(self.app.lab)
         except Exception as exc:
             self.app.report_error(exc)
             return
         self.app.status.object = "Ready."
+        self._update_accuracy()
         self.reload_mice()
+
+    def fit_selected(self):
+        """Refit the selected model on the current data, validate it and save it to DataJoint."""
+        if self.planner is None:
+            return
+        model = self.model_select.value
+        self.app.status.object = f"Fitting and validating '{model}' (up to ~20 s)..."
+        try:
+            self.planner.fit_and_store(model)
+        except Exception as exc:
+            self.app.report_error(exc)
+            self.app.status.object = "Fit failed - see error notification."
+            return
+        self.app.status.object = f"Saved a new fit of '{model}' to DataJoint."
+        self._update_accuracy()
+        self.refresh(force=True)
+
+    def _update_accuracy(self):
+        if self.planner is not None:
+            self.accuracy_table.object = self.planner.accuracy_table().drop(columns="key").round(3)
+
+    def _update_fit_status(self, model):
+        if self.planner is None:
+            self.fit_status.object = ""
+            return
+        age, text = self.planner.staleness(model)
+        color = "gray" if age != age else "green" if age < 3 else "darkorange" if age < 14 else "red"
+        self.fit_status.object = f"<span style='color:{color}'>**Model fit:** {text}</span>"
 
     def reload_mice(self):
         if self.planner is None:
@@ -829,7 +868,7 @@ class WaterPlanTab:
             return
         if self.planner is None:
             return
-        from ndnf_pipeline.utils.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER
+        from ndnf_pipeline.utils.water_restriction_model import parse_per_mouse, MAX_HOURS_WITHOUT_WATER, ENV_MODEL_TERMS
         from ndnf_pipeline.plot.water_plots import plot_water_plan
         epochs = list(self.mouse_select.value)
         target, hours, days = self.target_input.value, self.hours_input.value, self.days_input.value
@@ -843,10 +882,12 @@ class WaterPlanTab:
             pn.state.notifications.warning(str(exc))
             return
         p = self.planner
+        self._update_fit_status(model)
         notes = [f"Water = everything the mouse drinks, incl. water earned in the task. "
                  f"Mice have received up to {p.max_observed_water:.1f} ml (99th percentile); more is extrapolation. "
-                 f"Models fitted on {len(p.clean)} intervals of {p.clean['subject_id'].nunique()} mice "
-                 f"(data loaded {p.now:%m-%d %H:%M})."]
+                 f"Weighings loaded {p.now:%m-%d %H:%M}."]
+        if model in ENV_MODEL_TERMS:
+            notes.append(p.env_note)
         if hours > MAX_HOURS_WITHOUT_WATER:
             notes.insert(0, f"<span style='color:red'>**{hours:g} h is more than the {MAX_HOURS_WITHOUT_WATER} h limit "
                             f"without water.**</span>")

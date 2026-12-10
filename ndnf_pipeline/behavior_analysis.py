@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
 from ndnf_pipeline.utils.pipeline_tools import get_schema_name
-from ndnf_pipeline import experiment
+from ndnf_pipeline import experiment, analysis_log
 
 schema = dj.schema(get_schema_name('behavior_analysis'), locals())
 
@@ -622,3 +622,26 @@ class BlockStatisticsTouch(dj.Computed):
                                     'r_squared': r_squared})
             except RuntimeError:
                 pass
+
+
+@schema
+class WaterModelFit(dj.Manual):
+    definition = """
+    # A fitted water-restriction weight model (ndnf_pipeline.utils.water_restriction_model).
+    # The GUIs and WaterPlanner use the latest fit of each model instead of refitting.
+    water_model             : varchar(32)    # key in water_restriction_model.MODELS, e.g. 'interval'
+    fit_datetime            : datetime       # when it was fitted
+    ---
+    model_label             : varchar(128)
+    model_description       : varchar(2000)
+    formula = ''            : varchar(1000)  # statsmodels formula of the mixed model, if any
+    settings                : longblob       # constants used: interval range, outlier rules, model terms (dict)
+    data_until              : datetime       # latest weighing used (end of the latest training interval)
+    n_intervals             : int            # number of training intervals
+    n_mice                  : smallint
+    training_intervals      : longblob       # the intervals fitted on: subject_id, water_restriction_epoch_id and
+                                             # log_datetime of the watering that starts each (dict of lists)
+    parameters              : longblob       # everything needed to predict, plain numbers and strings (dict)
+    accuracy = null         : longblob       # forward-in-time validation at fitting time (dict), if computed
+    -> [nullable] analysis_log.ExecutionLog  # code version (git hash, diff, packages), user and host
+    """
