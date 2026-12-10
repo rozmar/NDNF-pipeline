@@ -583,7 +583,54 @@ class TrialsPerMouseTab:
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
 
 
-class WaterRestrictionTab:
+class _SharedWRSelection:
+    """Water Restriction and Water Plan share one mouse selection (institute, ended-epochs flag,
+    selected WR epochs): every user change is published to app.wr_selection, and the other tab
+    picks it up when it is shown (apply_shared, called on tab switch)."""
+
+    _applying = False
+    _pending = None   # epochs to select once the data is loaded
+
+    def _selection(self):
+        return {"institute": self.institute_select.value, "ended": self.ended_cb.value,
+                "epochs": list(self.mouse_select.value)}
+
+    def _publish(self, *_):
+        self.app.wr_selection = self._selection()
+
+    def _on_filter_changed(self, *_):
+        if self._applying:
+            return
+        self.reload_mice()
+        self._publish()
+
+    def _watch_selection(self):
+        self.institute_select.param.watch(self._on_filter_changed, "value")
+        self.ended_cb.param.watch(self._on_filter_changed, "value")
+        self.mouse_select.param.watch(self._guard.wrap(self._publish), "value")
+
+    def _wanted_epochs(self, epochs, default):
+        """Selection to apply after the epoch list was rebuilt: the shared one if pending, else the current one."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            return [e for e in pending if e in epochs]
+        return [e for e in self.mouse_select.value if e in epochs] or default
+
+    def apply_shared(self):
+        shared = getattr(self.app, "wr_selection", None)
+        if not shared or shared == self._selection():
+            return
+        self._applying = True
+        try:
+            self.institute_select.value = shared["institute"]
+            self.ended_cb.value = shared["ended"]
+        finally:
+            self._applying = False
+        self._pending = shared["epochs"]
+        self.reload_mice()
+
+
+class WaterRestrictionTab(_SharedWRSelection):
     """Weight and water over time for the selected WR epochs (mice); the top-bar subject is drawn thicker."""
 
     title = "Water Restriction"
@@ -610,8 +657,7 @@ class WaterRestrictionTab:
         refresh_btn.on_click(lambda e: self.refresh(force=True))
         for w in (self.mouse_select, self.x_select, self.range_select, self.after_cb):
             w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
-        self.institute_select.param.watch(lambda e: self.reload_mice(), "value")
-        self.ended_cb.param.watch(lambda e: self.reload_mice(), "value")
+        self._watch_selection()
 
         self.pane = make_plot_pane()
         left = pn.Column(self.institute_select, self.ended_cb, self.mouse_select, pn.Row(all_btn, none_btn),
@@ -646,15 +692,16 @@ class WaterRestrictionTab:
             epochs = sorted(ep.loc[(ep["institute_id"] == institute) if institute else slice(None), "epoch"])
         else:
             epochs = sorted(active_epochs(self.meas, institute=institute)["epoch"])
-        previous = [e for e in self.mouse_select.value if e in epochs]
+        wanted = self._wanted_epochs(epochs, [] if self.ended_cb.value else list(epochs))
         with self._guard:
             self.mouse_select.options = epochs
-            self.mouse_select.value = previous or ([] if self.ended_cb.value else list(epochs))
+            self.mouse_select.value = wanted
         self.refresh()
 
     def _select(self, epochs):
         with self._guard:
             self.mouse_select.value = epochs
+        self._publish()
         self.refresh()
 
     def refresh(self, *_, force=False):
@@ -731,7 +778,7 @@ class WaterStatusTab:
         self.app.run_plot(work, self.pane)
 
 
-class WaterPlanTab:
+class WaterPlanTab(_SharedWRSelection):
     """How much water to give: model prediction for one or more mice on water restriction."""
 
     title = "Water Plan"
@@ -776,8 +823,7 @@ class WaterPlanTab:
         for w in (self.mouse_select, self.model_select, self.target_input, self.hours_input, self.days_input,
                   self.water_input):
             w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
-        self.institute_select.param.watch(lambda e: self.reload_mice(), "value")
-        self.ended_cb.param.watch(lambda e: self.reload_mice(), "value")
+        self._watch_selection()
 
         self.notes = pn.pane.Markdown("", styles={"font-size": "0.85em"})
         self.table = pn.pane.DataFrame(None, index=False, sizing_mode="stretch_width")
@@ -849,16 +895,17 @@ class WaterPlanTab:
             return
         institute = None if self.institute_select.value == "All" else self.institute_select.value
         epochs = self.planner.epochs(active_only=not self.ended_cb.value, institute=institute)
-        previous = [e for e in self.mouse_select.value if e in epochs]
         subject_id, _ = self.app.get_selected_subject_session()
+        wanted = self._wanted_epochs(epochs, [e for e in epochs if e.split()[0] == subject_id][-1:])
         with self._guard:
             self.mouse_select.options = epochs
-            self.mouse_select.value = previous or [e for e in epochs if e.split()[0] == subject_id][-1:]
+            self.mouse_select.value = wanted
         self.refresh()
 
     def _select(self, epochs):
         with self._guard:
             self.mouse_select.value = epochs
+        self._publish()
         self.refresh()
 
     def refresh(self, *_, force=False):
@@ -1455,6 +1502,8 @@ class BehaviorGUI:
         pn.state.onload(self.startup_connect)
 
     def _on_tab_changed(self, event):
+        if self._tabs[event.new] in (self.water_restriction_tab, self.water_plan_tab):
+            self._tabs[event.new].apply_shared()
         if self._tabs[event.new] is self.video_generation_tab:
             self.video_generation_tab.sync_from_block_detail()
 

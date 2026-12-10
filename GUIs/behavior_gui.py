@@ -591,7 +591,47 @@ class TrialsPerMouseTab(ttk.Frame):
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
 
 
-class WaterRestrictionTab(ttk.Frame):
+class _SharedWRSelection:
+    """Water Restriction and Water Plan share one mouse selection (institute, ended-epochs flag,
+    selected WR epochs): every user change is published to app.wr_selection, and the other tab
+    picks it up when it is shown (apply_shared, called on tab switch)."""
+
+    _pending = None   # epochs to select once the data is loaded
+
+    def _selection(self):
+        return {"institute": self.institute_var.get(), "ended": self.ended_var.get(),
+                "epochs": self.get_selected_mice()}
+
+    def _publish(self):
+        self.app.wr_selection = self._selection()
+
+    def _on_filter_changed(self):
+        self.reload_mice()
+        self._publish()
+
+    def _on_mice_selected(self):
+        self._publish()
+        self.refresh()
+
+    def _wanted_epochs(self, epochs, default):
+        """Selection to apply after the epoch list was rebuilt: the shared one if pending, else the current one."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            return [e for e in pending if e in epochs]
+        previous = set(self.get_selected_mice())
+        return [e for e in epochs if e in previous] or default
+
+    def apply_shared(self):
+        shared = getattr(self.app, "wr_selection", None)
+        if not shared or shared == self._selection():
+            return
+        self.institute_var.set(shared["institute"])
+        self.ended_var.set(shared["ended"])
+        self._pending = shared["epochs"]
+        self.reload_mice()
+
+
+class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
     """Weight and water over time for the selected WR epochs (mice); the top-bar subject is drawn thicker."""
 
     def __init__(self, master, app):
@@ -605,10 +645,10 @@ class WaterRestrictionTab(ttk.Frame):
         self.institute_var = tk.StringVar(value="KOKI")
         institute = ttk.Combobox(left, textvariable=self.institute_var, values=["KOKI", "All"], width=10, state="readonly")
         institute.pack(anchor="w")
-        institute.bind("<<ComboboxSelected>>", lambda e: self.reload_mice())
+        institute.bind("<<ComboboxSelected>>", lambda e: self._on_filter_changed())
         self.ended_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(left, text="Include ended epochs", variable=self.ended_var,
-                        command=self.reload_mice).pack(anchor="w", pady=(4, 0))
+                        command=self._on_filter_changed).pack(anchor="w", pady=(4, 0))
         ttk.Label(left, text="Mice (WR epochs):").pack(anchor="w", pady=(6, 0))
         list_frame = ttk.Frame(left)
         list_frame.pack(fill="y", expand=True)
@@ -617,7 +657,7 @@ class WaterRestrictionTab(ttk.Frame):
         self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
         self.mouse_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.refresh())
+        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self._on_mice_selected())
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
@@ -674,8 +714,7 @@ class WaterRestrictionTab(ttk.Frame):
             epochs = sorted(ep.loc[(ep["institute_id"] == institute) if institute else slice(None), "epoch"])
         else:
             epochs = sorted(active_epochs(self.meas, institute=institute)["epoch"])
-        previous = set(self.get_selected_mice())
-        selected = [e for e in epochs if e in previous] or ([] if self.ended_var.get() else epochs)
+        selected = self._wanted_epochs(epochs, [] if self.ended_var.get() else epochs)
         self.mouse_listbox.delete(0, "end")
         for i, e in enumerate(epochs):
             self.mouse_listbox.insert("end", e)
@@ -688,6 +727,7 @@ class WaterRestrictionTab(ttk.Frame):
             self.mouse_listbox.selection_set(0, "end")
         else:
             self.mouse_listbox.selection_clear(0, "end")
+        self._publish()
         self.refresh()
 
     def get_selected_mice(self):
@@ -798,7 +838,7 @@ class WaterStatusTab(ttk.Frame):
         self.app.run_plot(work, self.panel)
 
 
-class WaterPlanTab(ttk.Frame):
+class WaterPlanTab(_SharedWRSelection, ttk.Frame):
     """How much water to give: model prediction for one or more mice on water restriction."""
 
     def __init__(self, master, app):
@@ -816,10 +856,10 @@ class WaterPlanTab(ttk.Frame):
         institute = ttk.Combobox(left, textvariable=self.institute_var, values=[INSTITUTE_DEFAULT, "All"],
                                  width=10, state="readonly")
         institute.pack(anchor="w")
-        institute.bind("<<ComboboxSelected>>", lambda e: self.reload_mice())
+        institute.bind("<<ComboboxSelected>>", lambda e: self._on_filter_changed())
         self.ended_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(left, text="Include ended epochs", variable=self.ended_var,
-                        command=self.reload_mice).pack(anchor="w", pady=(4, 0))
+                        command=self._on_filter_changed).pack(anchor="w", pady=(4, 0))
         ttk.Label(left, text="Mice (WR epochs):").pack(anchor="w", pady=(6, 0))
         list_frame = ttk.Frame(left)
         list_frame.pack(fill="y", expand=True)
@@ -828,7 +868,7 @@ class WaterPlanTab(ttk.Frame):
         self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
         self.mouse_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.refresh())
+        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self._on_mice_selected())
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(all_=True)).pack(side="left")
@@ -945,9 +985,8 @@ class WaterPlanTab(ttk.Frame):
             return
         institute = None if self.institute_var.get() == "All" else self.institute_var.get()
         epochs = self.planner.epochs(active_only=not self.ended_var.get(), institute=institute)
-        previous = set(self.get_selected_mice())
         subject_id, _ = self.app.get_selected_subject_session()
-        selected = [e for e in epochs if e in previous] or [e for e in epochs if e.split()[0] == subject_id][-1:]
+        selected = self._wanted_epochs(epochs, [e for e in epochs if e.split()[0] == subject_id][-1:])
         self.mouse_listbox.delete(0, "end")
         for i, e in enumerate(epochs):
             self.mouse_listbox.insert("end", e)
@@ -960,6 +999,7 @@ class WaterPlanTab(ttk.Frame):
             self.mouse_listbox.selection_set(0, "end")
         else:
             self.mouse_listbox.selection_clear(0, "end")
+        self._publish()
         self.refresh()
 
     def get_selected_mice(self):
@@ -1636,7 +1676,10 @@ class BehaviorGUI(tk.Tk):
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _on_tab_changed(self, event):
-        if self.notebook.nametowidget(self.notebook.select()) is self.video_generation_tab:
+        tab = self.notebook.nametowidget(self.notebook.select())
+        if tab in (self.water_restriction_tab, self.water_plan_tab):
+            tab.apply_shared()
+        if tab is self.video_generation_tab:
             self.video_generation_tab.sync_from_block_detail()
 
     def _build_status_bar(self):
