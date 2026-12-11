@@ -111,14 +111,47 @@ def plot_water_plan(planner, model, epochs, target_pct, hours, days=7, weights=N
     return fig
 
 
+def _source_note(p):
+    counts = p['source'].value_counts()
+    parts = [f"{counts[k]} {txt}" for k, txt in [('forward', 'forward (refit daily on earlier data)'),
+                                                  ('new data', 'after the fit'),
+                                                  ('outlier', 'flagged outliers'),
+                                                  ('in-sample', 'in-sample (fit used them)')] if counts.get(k)]
+    return f" ({', '.join(parts)})" if parts else ''
+
+
+def _draw_predictions(ax_rel, ax_g, pred, g, x_axis, color, baseline, x_min=None):
+    if not len(pred):
+        return
+    if x_min is not None:
+        pred = pred[pred['t'] >= x_min]
+    xcol = 't' if x_axis == 'date' else 'days_on_wr'
+    past, nxt = pred[pred['source'] != 'forecast'], pred[pred['source'] == 'forecast']
+    for ax, scale in [(ax_rel, 100 / baseline), (ax_g, 1.0)]:
+        ax.vlines(past[xcol], past['predicted'] * scale, past['actual'] * scale, color=color, lw=0.9, ls=':',
+                  alpha=0.8, zorder=2)
+        ax.scatter(past[xcol], past['predicted'] * scale, marker='D', s=22, facecolor='white', edgecolor=color,
+                   lw=1.1, zorder=4)
+        if len(nxt) and len(g):
+            last = g.iloc[-1]
+            x0 = last['log_datetime'] if x_axis == 'date' else last['days_on_wr']
+            y0 = last['weight'] * scale
+            for _, r in nxt.iterrows():
+                ax.plot([x0, r[xcol]], [y0, r['predicted'] * scale], ls='--', lw=1.1, color=color, alpha=0.8, zorder=2)
+                ax.scatter([r[xcol]], [r['predicted'] * scale], marker='D', s=34, facecolor='white', edgecolor=color,
+                           lw=1.6, zorder=4)
+
+
 def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=(85, 80), highlight=None,
-                     show_after_watering=True):
+                     show_after_watering=True, predictions=None, model_label=None):
     """Weight (% baseline), water drunk and weight (g) over time for the selected WR epochs.
 
     meas: water_restriction_model.load_measurements(lab); epochs: e.g. ['M033 WR01', 'M034 WR01'].
     x_axis: 'date' or 'days' (days on water restriction). last_days: only the last N days (None = all).
     Before-watering weights are the line; with show_after_watering, a thin vertical tick goes up to the
     weight after watering. Water: filled = total drunk, open = earned in the task.
+    predictions: WaterPlanner.history_predictions(model, epochs) - drawn as open diamonds, joined to the
+    actual weight by a dotted line; the forecast for the next weighing is joined to the latest weight (dashed).
     """
     import matplotlib.dates as mdates
 
@@ -152,6 +185,9 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
             ok = after.notna()
             ax_rel.vlines(x[ok], g.loc[ok, 'rel_weight'], 100 * after[ok] / baseline, color=c, lw=1, alpha=0.45)
             ax_g.vlines(x[ok], g.loc[ok, 'weight'], after[ok], color=c, lw=1, alpha=0.45)
+        if predictions is not None:
+            _draw_predictions(ax_rel, ax_g, predictions[predictions['epoch'] == epoch], g, x_axis, c, baseline,
+                              data['log_datetime'].min() if last_days is not None else None)
         ax_water.plot(x, g['intake'], '-o', color=c, lw=lw * 0.7, ms=ms, alpha=0.9)
         earned = g['water_earned'] > 0
         ax_water.scatter(x[earned], g.loc[earned, 'water_earned'], s=28, facecolor='white', edgecolor=c, lw=1.2,
@@ -165,14 +201,26 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
     if lowest is not None:
         ax_rel.axhspan(0, lowest, color='#ffdddd', zorder=0)
     rel = data['rel_weight'].dropna()
+    if predictions is not None and len(rel):
+        p = predictions[predictions['epoch'].isin(epochs) & (predictions['t'] >= data['log_datetime'].min())]
+        rel = pd.concat([rel, (100 * p['predicted'] / p['wr_start_weight']).dropna()])
     if len(rel):
         ax_rel.set_ylim(min(rel.min(), lowest or rel.min()) - 3, max(rel.max(), 100) + 3)
 
     ax_rel.set_ylabel('Weight (% of baseline)')
     ax_water.set_ylabel('Water drunk (ml)')
     ax_g.set_ylabel('Weight (g)')
-    ax_rel.set_title('Before watering (line)' + (', up to after watering (tick)' if show_after_watering else '')
-                     + '  ·  water: filled = total drunk, open = earned in the task', fontsize=10, loc='left')
+    title = ('Before watering (line)' + (', up to after watering (tick)' if show_after_watering else '')
+             + '  ·  water: filled = total drunk, open = earned in the task')
+    if predictions is not None:
+        p = predictions[predictions['epoch'].isin(epochs) & predictions['actual'].notna()]
+        if last_days is not None:
+            p = p[p['t'] >= pd.Timestamp.now() - pd.Timedelta(days=last_days)]
+        err = (p['predicted'] - p['actual']).abs()
+        title += (f"\n◇ predicted by {model_label or 'the model'}  ·  dashed: next weighing in 24 h, with the water logged"
+                  + (f"\nmean prediction error {err.mean():.2f} g over the {len(err)} weighings shown" + _source_note(p)
+                     if len(err) else ''))
+    ax_rel.set_title(title, fontsize=10, loc='left')
     for ax in axes:
         ax.grid(alpha=0.25)
         ax.spines[['top', 'right']].set_visible(False)

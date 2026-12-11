@@ -10,6 +10,7 @@ import queue
 import sys
 import threading
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 import tkinter as tk
@@ -28,6 +29,8 @@ sys.path.insert(0, str(GUIS_DIR))
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
+
+SELECT_SETTLE_MS = 500   # a multi-select list refreshes once no click came for this long
 
 
 class UniformRangeControl(ttk.Frame):
@@ -360,7 +363,7 @@ class BlockDetailTab(ttk.Frame):
         self.trial_listbox.configure(yscrollcommand=scrollbar.set)
         self.trial_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.trial_listbox.bind("<<ListboxSelect>>", lambda e: self.refresh())
+        self.trial_listbox.bind("<<ListboxSelect>>", lambda e: self.app.debounce(self.trial_listbox, self.refresh))
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=self.select_all_trials).pack(side="left")
@@ -511,7 +514,7 @@ class TrialsPerMouseTab(ttk.Frame):
         self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
         self.mouse_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.refresh())
+        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.app.debounce(self.mouse_listbox, self.refresh))
 
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
@@ -593,14 +596,14 @@ WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days"
 
 class _SharedWRSelection:
     """Water Restriction and Water Plan share one mouse selection (institute, ended-epochs flag,
-    selected WR epochs): every user change is published to app.wr_selection, and the other tab
+    selected WR epochs) and the model (model_var, a label of MODELS): every user change is published to app.wr_selection, and the other tab
     picks it up when it is shown (apply_shared, called on tab switch)."""
 
     _pending = None   # epochs to select once the data is loaded
 
     def _selection(self):
         return {"institute": self.institute_var.get(), "ended": self.ended_var.get(),
-                "epochs": self.get_selected_mice()}
+                "epochs": self.get_selected_mice(), "model": self.model_var.get()}
 
     def _publish(self):
         self.app.wr_selection = self._selection()
@@ -610,6 +613,10 @@ class _SharedWRSelection:
         self._publish()
 
     def _on_mice_selected(self):
+        self._publish()
+        self.refresh()
+
+    def _on_model_selected(self):
         self._publish()
         self.refresh()
 
@@ -627,6 +634,7 @@ class _SharedWRSelection:
             return
         self.institute_var.set(shared["institute"])
         self.ended_var.set(shared["ended"])
+        self.model_var.set(shared["model"])
         self._pending = shared["epochs"]
         self.reload_mice()
 
@@ -657,12 +665,13 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
         self.mouse_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self._on_mice_selected())
+        self.mouse_listbox.bind("<<ListboxSelect>>",
+                                lambda e: self.app.debounce(self.mouse_listbox, self._on_mice_selected))
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=self.reload).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.reload)).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True)
@@ -684,8 +693,35 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left", padx=(12, 0))
         self.auto_refresh_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
+        from ndnf_pipeline.utils.water_restriction_model import MODELS
+        self._models = MODELS
+        self._model_by_label = {v[0]: k for k, v in MODELS.items()}
+        model_row = ttk.Frame(right)
+        model_row.pack(fill="x", padx=5, pady=(0, 5))
+        self.show_model_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(model_row, text="Show model predictions:", variable=self.show_model_var,
+                        command=lambda: self.app.run_busy(self.refresh)).pack(side="left")
+        self.model_var = tk.StringVar(value=MODELS["interval"][0])
+        model = ttk.Combobox(model_row, textvariable=self.model_var, values=[v[0] for v in MODELS.values()],
+                             width=58, state="readonly")
+        model.pack(side="left", padx=(4, 0))
+        model.bind("<<ComboboxSelected>>", lambda e: self.app.run_busy(self._on_model_selected))
+        ttk.Label(model_row, text="(same model as on Water Plan)", foreground="gray").pack(side="left", padx=(6, 0))
         self.panel = PlotPanel(right)
         self.panel.pack(fill="both", expand=True)
+
+    def _predictions(self, model, epochs):
+        """The model's past and next-weighing predictions, from the Water Plan tab's planner (loaded if needed)."""
+        plan_tab = self.app.water_plan_tab
+        if plan_tab.planner is None:
+            plan_tab.refit()
+        if plan_tab.planner is None:
+            return None
+        try:
+            return plan_tab.planner.history_predictions(model, epochs)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return None
 
     def on_subject_changed(self):
         if self.meas is None:
@@ -741,11 +777,14 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         from ndnf_pipeline.plot.water_plots import plot_wr_overview
         subject_id, _ = self.app.get_selected_subject_session()
         epochs = self.get_selected_mice()
+        model = self._model_by_label[self.model_var.get()]
+        predictions = self._predictions(model, epochs) if self.show_model_var.get() and epochs else None
 
         def work():
             return plot_wr_overview(self.meas, epochs, x_axis=self.x_var.get(), last_days=WR_RANGES[self.range_var.get()],
                                     highlight=[e for e in epochs if e.split()[0] == subject_id],
-                                    show_after_watering=self.after_var.get())
+                                    show_after_watering=self.after_var.get(),
+                                    predictions=predictions, model_label=self._models[model][0])
 
         self.app.run_plot(work, self.panel)
 
@@ -868,12 +907,13 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
         self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
         self.mouse_listbox.pack(side="left", fill="y")
         scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self._on_mice_selected())
+        self.mouse_listbox.bind("<<ListboxSelect>>",
+                                lambda e: self.app.debounce(self.mouse_listbox, self._on_mice_selected))
         button_row = ttk.Frame(left)
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(all_=True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(all_=False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=self.refit).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.refit)).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True, padx=5, pady=5)
@@ -884,8 +924,8 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
         model = ttk.Combobox(row1, textvariable=self.model_var, values=[v[0] for v in MODELS.values()],
                              width=58, state="readonly")
         model.pack(side="left", padx=(4, 0))
-        model.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        ttk.Button(row1, text="Fit selected model + save", command=self.fit_selected).pack(side="left", padx=(8, 0))
+        model.bind("<<ComboboxSelected>>", lambda e: self._on_model_selected())
+        ttk.Button(row1, text="Fit selected model + save", command=lambda: self.app.run_busy(self.fit_selected)).pack(side="left", padx=(8, 0))
         self.fit_status_var = tk.StringVar(value="")
         self.fit_status_label = ttk.Label(right, textvariable=self.fit_status_var, wraplength=1000)
         self.fit_status_label.pack(fill="x", pady=(2, 0))
@@ -1556,6 +1596,9 @@ class BehaviorGUI(tk.Tk):
         self.lab = None
         self.experiment = None
         self._sessions_by_label = {}
+        self._busy_depth = 0
+        self._debounce_jobs = {}    # widget -> pending after() id
+        self._deferred_plots = {}   # panel -> (tab, work_fn): plots of hidden tabs, drawn when the tab is shown
 
         self._build_menu()
         self._build_top_bar()
@@ -1583,7 +1626,7 @@ class BehaviorGUI(tk.Tk):
         self.subject_var = tk.StringVar()
         self.subject_cb = ttk.Combobox(bar, textvariable=self.subject_var, state="readonly", width=20)
         self.subject_cb.pack(side="left", padx=(4, 16))
-        self.subject_cb.bind("<<ComboboxSelected>>", lambda e: self.on_subject_selected())
+        self.subject_cb.bind("<<ComboboxSelected>>", lambda e: self.run_busy(self.on_subject_selected))
 
         ttk.Label(bar, text="Session(s):").pack(side="left")
         session_frame = ttk.Frame(bar)
@@ -1594,7 +1637,8 @@ class BehaviorGUI(tk.Tk):
         self.session_listbox.configure(yscrollcommand=session_scrollbar.set)
         self.session_listbox.pack(side="left")
         session_scrollbar.pack(side="left", fill="y")
-        self.session_listbox.bind("<<ListboxSelect>>", lambda e: self.on_session_selected())
+        self.session_listbox.bind("<<ListboxSelect>>",
+                                  lambda e: self.debounce(self.session_listbox, self.on_session_selected))
         ttk.Label(bar, text="(ctrl/shift-click to compare several)", foreground="gray").pack(side="left", padx=(4, 16))
 
     def _build_shared_force_controls(self):
@@ -1676,11 +1720,22 @@ class BehaviorGUI(tk.Tk):
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _on_tab_changed(self, event):
-        tab = self.notebook.nametowidget(self.notebook.select())
-        if tab in (self.water_restriction_tab, self.water_plan_tab):
-            tab.apply_shared()
-        if tab is self.video_generation_tab:
-            self.video_generation_tab.sync_from_block_detail()
+        with self.busy():
+            tab = self._current_tab()
+            if tab in (self.water_restriction_tab, self.water_plan_tab):
+                tab.apply_shared()
+            if tab is self.video_generation_tab:
+                self.video_generation_tab.sync_from_block_detail()
+            # plots requested while this tab was hidden (anything replotted above already dropped its entry)
+            for panel, (owner, work_fn) in list(self._deferred_plots.items()):
+                if owner is tab:
+                    self.run_plot(work_fn, panel)
+
+    def _current_tab(self):
+        try:
+            return self.notebook.nametowidget(self.notebook.select())
+        except (KeyError, tk.TclError):
+            return None
 
     def _build_status_bar(self):
         self.status_var = tk.StringVar(value="Not connected.")
@@ -1804,16 +1859,86 @@ class BehaviorGUI(tk.Tk):
 
     # --- plotting / error helpers ---
     def run_plot(self, work_fn, panel):
-        self.status_var.set("Plotting...")
-        self.update_idletasks()
-        try:
-            fig = work_fn()
-        except Exception as exc:
-            self.report_error(exc)
-            self.status_var.set("Plot failed - see error dialog.")
+        """Draw work_fn() into panel. A panel on a hidden tab is only drawn once its tab is shown
+        (the latest request per panel is kept), so a selection change replots just the visible tab."""
+        tab = panel
+        while tab is not None and not any(tab is t for t in self._tabs):
+            tab = tab.master
+        if tab is not None and tab is not self._current_tab():
+            self._deferred_plots[panel] = (tab, work_fn)
             return
-        panel.show_figure(fig)
-        self.status_var.set("Ready.")
+        self._deferred_plots.pop(panel, None)
+        with self.busy():
+            self.status_var.set("Plotting...")
+            try:
+                fig = work_fn()
+            except Exception as exc:
+                self.report_error(exc)
+                self.status_var.set("Plot failed - see error dialog.")
+                return
+            panel.show_figure(fig)
+            self.status_var.set("Ready.")
+
+    # --- responsiveness: settle multi-select clicks, block input while working ---
+    def debounce(self, widget, callback, delay_ms=SELECT_SETTLE_MS):
+        """Run callback once no further call for this widget came within delay_ms (ctrl/shift-clicking
+        several items then triggers one refresh instead of one per click)."""
+        job = self._debounce_jobs.pop(widget, None)
+        if job is not None:
+            self.after_cancel(job)
+
+        def fire():
+            self._debounce_jobs.pop(widget, None)
+            self.run_busy(callback)
+
+        self._debounce_jobs[widget] = self.after(delay_ms, fire)
+
+    def run_busy(self, callback):
+        with self.busy():
+            callback()
+
+    def _listboxes(self, widget=None):
+        for child in (widget or self).winfo_children():
+            if isinstance(child, tk.Listbox):
+                yield child
+            yield from self._listboxes(child)
+
+    @contextmanager
+    def busy(self):
+        """While the body runs (it blocks the event loop): busy cursor, lists greyed out, and every
+        mouse click on the window is swallowed by Tk's busy layer instead of being replayed afterwards.
+        Nested uses are free."""
+        self._busy_depth += 1
+        if self._busy_depth > 1:
+            try:
+                yield
+            finally:
+                self._busy_depth -= 1
+            return
+        greyed = []
+        try:
+            self.tk.call("tk", "busy", "hold", self, "-cursor", "watch")
+            for lb in self._listboxes():
+                greyed.append((lb, lb.cget("foreground")))
+                lb.configure(foreground="gray60")
+            self.update_idletasks()
+            yield
+        finally:
+            try:
+                # deliver the clicks queued during the work while the busy layer still covers the
+                # window, so they are dropped rather than applied to the lists afterwards
+                self.update()
+            finally:
+                self._busy_depth -= 1
+                for lb, fg in greyed:
+                    try:
+                        lb.configure(foreground=fg)
+                    except tk.TclError:
+                        pass
+                try:
+                    self.tk.call("tk", "busy", "forget", self)
+                except tk.TclError:
+                    pass
 
     def report_error(self, exc):
         # traceback.print_exc() would print nothing useful here ("NoneType: None"): it reads

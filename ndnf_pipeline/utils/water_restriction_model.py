@@ -506,8 +506,14 @@ class WaterPlanner:
         state, used = self._fit_now(model)
         accuracy = None
         if evaluate:
-            accuracy = _accuracy_summary(self._forward_predictions([model], freq), model)
+            forward = self._forward_predictions([model], freq)
+            accuracy = _accuracy_summary(forward, model)
             accuracy['refit'] = {'D': 'daily', 'W': 'weekly'}.get(freq, freq)
+            # every forward prediction (next weight, g), so the GUI can show the model against the data
+            accuracy['forward_predictions'] = {
+                'epoch': forward['epoch'].astype(str).tolist(),
+                'log_datetime': forward['log_datetime'].dt.strftime('%Y-%m-%d %H:%M:%S').tolist(),
+                'weight_next': forward[model].astype(float).tolist()}
             self.fit_info[model]['accuracy'] = accuracy
         if self.fit_table is None:
             raise RuntimeError(f'cannot save the fit: behavior_analysis is not available ({self.store_error})')
@@ -646,6 +652,52 @@ class WaterPlanner:
                          .sort_values('MAE (g)').reset_index(drop=True))
         self.accuracy_predictions = pred
         return self.accuracy
+
+    def history_predictions(self, model, epochs):
+        """The model's next-weight prediction for every past interval of `epochs` it applies to (day >= ACUTE_DAYS,
+        MIN_INTERVAL_H..MAX_INTERVAL_H, weight after watering logged), plus a forecast 24 h after each epoch's
+        latest weighing (from the water logged there).
+
+        Columns: epoch, t (when the predicted weighing is / was), days_on_wr (at t), wr_start_weight, predicted,
+        actual (NaN for the forecast) and source:
+          'forward'   - predicted by the daily refits on the earlier data only (stored with the fit),
+          'new data'  - predicted by the stored fit; the interval ended after the fit's data,
+          'outlier'   - flagged as a putative measurement error (never used for fitting), predicted by the stored fit,
+          'in-sample' - predicted by the stored fit, which was fitted on this interval (looks better than it is),
+          'forecast'  - the coming weighing.
+        """
+        state, info = self.states[model], self.fit_info[model]
+        iv = self.intervals[self.intervals['epoch'].isin(epochs)]
+        out = pd.DataFrame({'epoch': iv['epoch'], 'log_datetime': iv['log_datetime'], 't': iv['t_next'],
+                            'days_on_wr': iv['days_on_wr'] + iv['elapsed_h'] / 24,
+                            'wr_start_weight': iv['wr_start_weight'], 'actual': iv['weight_next'],
+                            'predicted': iv['weight_after_watering'].to_numpy() - predict_state(state, iv)})
+        used = ~iv['outlier'] & (iv['t_next'] <= info['data_until'])
+        out['source'] = np.where(iv['outlier'], 'outlier', np.where(used, 'in-sample', 'new data'))
+        forward = (info.get('accuracy') or {}).get('forward_predictions')
+        if forward:
+            fwd = pd.DataFrame(forward).assign(log_datetime=lambda d: pd.to_datetime(d['log_datetime']))
+            out = out.merge(fwd.rename(columns={'weight_next': 'forward'}), on=['epoch', 'log_datetime'], how='left')
+            has = out['forward'].notna()
+            out.loc[has, 'predicted'] = out.loc[has, 'forward']
+            out.loc[has, 'source'] = 'forward'
+            out = out.drop(columns='forward')
+        rows = [out.drop(columns='log_datetime')]
+        for epoch in epochs:
+            g = self.feat[self.feat['epoch'] == epoch]
+            if not len(g):
+                continue
+            last = g.iloc[-1]
+            if pd.isna(last['water_given']) and pd.isna(last['weight_after_watering']):
+                continue                      # no water logged yet at the latest weighing
+            try:
+                predicted = self.predict_next(model, epoch, float(last['weight']), float(last['intake']), 24.0)
+            except Exception:
+                continue
+            rows.append(pd.DataFrame([{'epoch': epoch, 't': last['log_datetime'] + pd.Timedelta(hours=24),
+                                       'days_on_wr': last['days_on_wr'] + 1, 'wr_start_weight': last['wr_start_weight'],
+                                       'actual': np.nan, 'predicted': predicted, 'source': 'forecast'}]))
+        return pd.concat(rows, ignore_index=True)
 
     def predict_next(self, model, epoch, weight, water, hours=24.0, **row_kwargs):
         """Expected weight (g) at the next weighing, `hours` after giving `water` ml to a mouse of `weight` g."""

@@ -585,7 +585,7 @@ WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days"
 
 class _SharedWRSelection:
     """Water Restriction and Water Plan share one mouse selection (institute, ended-epochs flag,
-    selected WR epochs): every user change is published to app.wr_selection, and the other tab
+    selected WR epochs) and the model: every user change is published to app.wr_selection, and the other tab
     picks it up when it is shown (apply_shared, called on tab switch)."""
 
     _applying = False
@@ -593,7 +593,7 @@ class _SharedWRSelection:
 
     def _selection(self):
         return {"institute": self.institute_select.value, "ended": self.ended_cb.value,
-                "epochs": list(self.mouse_select.value)}
+                "epochs": list(self.mouse_select.value), "model": self.model_select.value}
 
     def _publish(self, *_):
         self.app.wr_selection = self._selection()
@@ -608,6 +608,7 @@ class _SharedWRSelection:
         self.institute_select.param.watch(self._on_filter_changed, "value")
         self.ended_cb.param.watch(self._on_filter_changed, "value")
         self.mouse_select.param.watch(self._guard.wrap(self._publish), "value")
+        self.model_select.param.watch(self._guard.wrap(self._publish), "value")
 
     def _wanted_epochs(self, epochs, default):
         """Selection to apply after the epoch list was rebuilt: the shared one if pending, else the current one."""
@@ -624,6 +625,8 @@ class _SharedWRSelection:
         try:
             self.institute_select.value = shared["institute"]
             self.ended_cb.value = shared["ended"]
+            with self._guard:
+                self.model_select.value = shared["model"]
         finally:
             self._applying = False
         self._pending = shared["epochs"]
@@ -652,10 +655,16 @@ class WaterRestrictionTab(_SharedWRSelection):
         self.x_select = pn.widgets.RadioButtonGroup(options=["Date", "Days on WR"], value="Date", width=200)
         self.range_select = pn.widgets.Select(name="Time range", options=list(WR_RANGES), value="Last 30 days", width=140)
         self.after_cb = pn.widgets.Checkbox(name="Show weight after watering", value=False)
+        from ndnf_pipeline.utils.water_restriction_model import MODELS
+        self._models = MODELS
+        self.show_model_cb = pn.widgets.Checkbox(name="Show model predictions", value=False)
+        self.model_select = pn.widgets.Select(options={v[0]: k for k, v in MODELS.items()}, value="interval",
+                                              width=420)
         self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
         refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
         refresh_btn.on_click(lambda e: self.refresh(force=True))
-        for w in (self.mouse_select, self.x_select, self.range_select, self.after_cb):
+        for w in (self.mouse_select, self.x_select, self.range_select, self.after_cb, self.show_model_cb,
+                  self.model_select):
             w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
         self._watch_selection()
 
@@ -663,7 +672,9 @@ class WaterRestrictionTab(_SharedWRSelection):
         left = pn.Column(self.institute_select, self.ended_cb, self.mouse_select, pn.Row(all_btn, none_btn),
                          reload_btn, width=200)
         controls = pn.Row(self.x_select, self.range_select, self.after_cb, refresh_btn, self.auto_refresh_cb)
-        self.panel = pn.Row(left, pn.Column(controls, self.pane))
+        model_row = pn.Row(self.show_model_cb, self.model_select,
+                           pn.pane.Markdown("(same model as on Water Plan)", styles={"color": "gray"}))
+        self.panel = pn.Row(left, pn.Column(controls, model_row, self.pane))
 
     def on_subject_changed(self):
         if self.meas is None:
@@ -704,6 +715,19 @@ class WaterRestrictionTab(_SharedWRSelection):
         self._publish()
         self.refresh()
 
+    def _predictions(self, model, epochs):
+        """The model's past and next-weighing predictions, from the Water Plan tab's planner (loaded if needed)."""
+        plan_tab = self.app.water_plan_tab
+        if plan_tab.planner is None:
+            plan_tab.refit()
+        if plan_tab.planner is None:
+            return None
+        try:
+            return plan_tab.planner.history_predictions(model, epochs)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return None
+
     def refresh(self, *_, force=False):
         if not force and not self.auto_refresh_cb.value:
             return
@@ -712,12 +736,15 @@ class WaterRestrictionTab(_SharedWRSelection):
         from ndnf_pipeline.plot.water_plots import plot_wr_overview
         subject_id, _ = self.app.get_selected_subject_session()
         epochs = list(self.mouse_select.value)
+        model = self.model_select.value
+        predictions = self._predictions(model, epochs) if self.show_model_cb.value and epochs else None
 
         def work():
             return plot_wr_overview(self.meas, epochs, x_axis="date" if self.x_select.value == "Date" else "days",
                                     last_days=WR_RANGES[self.range_select.value],
                                     highlight=[e for e in epochs if e.split()[0] == subject_id],
-                                    show_after_watering=self.after_cb.value)
+                                    show_after_watering=self.after_cb.value,
+                                    predictions=predictions, model_label=self._models[model][0])
 
         self.app.run_plot(work, self.pane)
 
