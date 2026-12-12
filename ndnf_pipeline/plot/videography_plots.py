@@ -141,7 +141,7 @@ class _CameraReader:
 
     read(file_idx, abs_frame) returns the frame ready for _prepare_frame: a BGR uint8 image for
     ordinary cameras, or a float32 temperature image (°C) - just the radiometric half of the
-    sensor frame - for thermal cameras. Keeps the current file open and reads forward instead of
+    sensor frame, turned upright (utils.thermal.orient) - for thermal cameras. Keeps the current file open and reads forward instead of
     seeking whenever it can (see _advance_to_frame).
     """
 
@@ -169,7 +169,9 @@ class _CameraReader:
             raise RuntimeError(f"Could not read frame {abs_frame} from video file: {self.paths[file_idx]}")
         if thermal is not None:
             c0, c1 = thermal['thermal_cols']
-            frame = frame[:, c0:c1].astype(np.float32) * thermal['raw_scale'] + thermal['raw_offset']
+            from ndnf_pipeline.utils.thermal import orient
+            frame = np.ascontiguousarray(orient(
+                frame[:, c0:c1].astype(np.float32) * thermal['raw_scale'] + thermal['raw_offset']))
         return frame
 
     def release(self):

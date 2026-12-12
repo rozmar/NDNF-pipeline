@@ -109,6 +109,16 @@ def host_to_harp(host_time, clock_fit):
     return clock_fit['slope'] * np.asarray(host_time, dtype=float) + clock_fit['intercept']
 
 
+# the camera is mounted rotated: its sensor image shows the scene turned 90° to the left, so
+# temperature images are turned 90° clockwise (np.rot90 k=-1) to show the scene upright
+THERMAL_ROT90_K = -1
+
+
+def orient(image):
+    """Upright view of a thermal image (or a stack of them, frames on the first axis)."""
+    return np.rot90(image, k=THERMAL_ROT90_K, axes=(-2, -1))
+
+
 def raw_to_celsius(raw, raw_scale, raw_offset):
     return np.asarray(raw, dtype=np.float32) * raw_scale + raw_offset
 
@@ -135,6 +145,6 @@ def split_frames(frames, frame_layout):
 
 
 def read_thermal_celsius(video_path, frame_layout, raw_scale, raw_offset, start=0, stop=None):
-    """Temperature images (°C, float32) of frames [start, stop) of one thermal video."""
+    """Upright temperature images (°C, float32) of frames [start, stop) of one thermal video."""
     thermal, _ = split_frames(read_frames(video_path, frame_layout, start, stop), frame_layout)
-    return raw_to_celsius(thermal, raw_scale, raw_offset)
+    return orient(raw_to_celsius(thermal, raw_scale, raw_offset))
