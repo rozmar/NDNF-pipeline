@@ -74,6 +74,41 @@ def _lut_in_channel_space(forcemap_im, action_limits, action_channel, row_action
             lut = np.flip(lut, axis=dim)
     return np.ascontiguousarray(lut), force_axes
 
+def _session_folder_datetime(subject_id, rig, session_folder):
+    # (local datetime, data version) of a raw session folder named <subject_id>_<UTC timestamp>
+    session_str = session_folder[len(subject_id)+1:]
+    for fmt in _SESSION_FORMATS:
+        try:
+            session_datetime = datetime.strptime(session_str, fmt)
+            break
+        except ValueError:
+            continue
+    else:
+        raise ValueError(f"Unrecognized session folder format: {session_str!r}")
+    session_datetime = session_datetime.replace(tzinfo=ZoneInfo("UTC"))
+    if 'AIND' in rig:
+        return session_datetime.astimezone(ZoneInfo("America/Los_Angeles")), 'v1'
+    session_datetime = session_datetime.astimezone(ZoneInfo("Europe/Budapest"))
+    if session_datetime < datetime(2026, 2, 22, tzinfo=ZoneInfo('Europe/Budapest')):
+        return session_datetime, 'v2'
+    return session_datetime, 'v3'
+
+
+def _session_raw_folders(dj, subject_id, rig, session_date):
+    # raw folders of one session, chronologically: every <subject_id>_* folder recorded on session_date
+    behavior_folder = os.path.join(dj.config['path.raw_data'], 'behavior', rig, subject_id)
+    if not os.path.isdir(behavior_folder):
+        return []
+    folders = []
+    for session_folder in sorted(os.listdir(behavior_folder)):
+        if not session_folder.startswith(subject_id + '_'):
+            continue
+        session_datetime, data_version = _session_folder_datetime(subject_id, rig, session_folder)
+        if session_datetime.date() == session_date:
+            folders.append((session_datetime, os.path.join(behavior_folder, session_folder)))
+    return [path for _, path in sorted(folders)]
+
+
 def _to_float_or_none(value):
     try:
         return float(value)
@@ -321,39 +356,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
             session_data_versions = []
             for session_folder in session_folders_:
                 if session_folder.startswith(subject_id+'_'):
-                    if 'AIND' in rig:
-                        session_str = session_folder[len(subject_id)+1:]
-                        for fmt in _SESSION_FORMATS:
-                            try:
-                                session_datetime = datetime.strptime(session_str, fmt)
-                                break
-                            except ValueError:
-                                continue
-                        else:
-                            raise ValueError(f"Unrecognized session folder format: {session_str!r}")
-
-                        session_datetime = session_datetime.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("America/Los_Angeles"))
-                        data_version = 'v1'
-                    else:
-                        #print('what is the timezone of rig {}'.format(rig))
-
-
-                        session_str = session_folder[len(subject_id)+1:]
-                        for fmt in _SESSION_FORMATS:
-                            try:
-                                session_datetime = datetime.strptime(session_str, fmt)
-                                break
-                            except ValueError:
-                                continue
-                        else:
-                            raise ValueError(f"Unrecognized session folder format: {session_str!r}")
-
-                        session_datetime = session_datetime.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Budapest"))
-                        if session_datetime<datetime(2026,2,22,tzinfo = ZoneInfo(key='Europe/Budapest')):
-                            data_version = 'v2'
-                        else:
-                            data_version = 'v3'
-                    #print('data version for session {} is {}'.format(session_folder,data_version))
+                    session_datetime, data_version = _session_folder_datetime(subject_id, rig, session_folder)
                     session_folder_date = session_datetime.date()
                     session_folder_time = session_datetime.time()
                     session_folder_dates.append(session_folder_date)

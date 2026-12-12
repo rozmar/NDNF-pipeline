@@ -30,19 +30,22 @@ VIDEO_QUALITY_PRESETS = {
 }
 VIDEO_QUALITY_DEFAULT = 'low'
 
+# thermal camera frames are shown as temperature (°C) through this colormap, with a colorbar
+THERMAL_CMAP = 'inferno'
+
 _LABELS = {
     'en': dict(time='Time (s)', feedback='Feedback',
                fb_start='start', fb_target='target',
                force_x='Left - Right (g)',
                force_y='Posterior - Anterior (g)',
                force_time='Force (g)', lr_label='Left - Right', pa_label='Posterior - Anterior',
-               lbl_target='Target', lbl_current='Current'),
+               lbl_target='Target', lbl_current='Current', temperature='Temperature (°C)'),
     'hu': dict(time='Idő (mp)', feedback='Visszajelzés',
                fb_start='start', fb_target='cél',
                force_x='Bal - Jobb erő (g)',
                force_y='Hátsó - Elülső erő (g)',
                force_time='Erő (g)', lr_label='Bal - Jobb', pa_label='Hátsó - Elülső',
-               lbl_target='Cél', lbl_current='Aktuális'),
+               lbl_target='Cél', lbl_current='Aktuális', temperature='Hőmérséklet (°C)'),
 }
 
 
@@ -72,42 +75,112 @@ def _resolve_case_insensitive(root, relative_path):
     return current
 
 
-def _camera_video_file(videography, dj, key, camera_name, trials_needed):
-    """Resolve a camera's raw video file path + its full per-file frame_times array.
+def _camera_frames(videography, dj, key, camera_name):
+    """Every frame a camera recorded in a session, across all of its video files.
 
-    Trials with no TrialVideo entry for this camera (e.g. a dropped/missing recording, which
-    does happen) are skipped; only the first trial that has one is needed to locate the file.
+    A camera can have several files per session: one per raw session folder, and untriggered
+    thermal cameras additionally start a new file every few trials. Returns a dict with
+    video_file_paths / thermal_params (one entry per file; thermal_params is None for ordinary
+    cameras) and per-frame arrays frame_file_idx (position in video_file_paths), frame_abs_indices
+    (frame number within that file) and frame_session_times, sorted by time.
     """
-    current_file_idx = None
-    video_file_path = None
-    for trial in trials_needed:
-        tv_query = videography.TrialVideo() & key & {'device': camera_name, 'trial': trial}
-        if len(tv_query) != 1:
-            continue
-        current_file_idx = tv_query.fetch1('video_file_idx')
-        vf = (videography.VideoFile() & key & {'device': camera_name,
-                                                'video_file_idx': current_file_idx}).fetch1()
+    files = (videography.VideoFile * videography.VideoFileFrameTimes & key & {'device': camera_name}).fetch(
+        'video_file_idx', 'file_path', 'frame_times', order_by='video_file_idx', as_dict=True)
+    if not files:
+        raise RuntimeError(f"No video found for camera '{camera_name}' in this session.")
+    thermal_rows = {}
+    if hasattr(videography, 'ThermalVideoFile'):
+        thermal_rows = {row['video_file_idx']: row for row in (videography.ThermalVideoFile & key & {
+            'device': camera_name}).fetch('video_file_idx', 'raw_scale', 'raw_offset', 'frame_layout', as_dict=True)}
+    paths, thermal_params, file_idx, abs_idx, times = [], [], [], [], []
+    for pos, f in enumerate(files):
         # file_path is recorded with Windows-style backslashes by the acquisition machine;
         # os.path.join/os.path.exists don't treat '\' as a separator on Linux/Mac, so without
         # this the whole thing silently glues into one nonexistent filename with literal
         # backslashes in it (cv2.VideoCapture then just fails to open, with no clear error)
-        relative_path = vf['file_path'].replace('\\', '/')
-        video_file_path = _resolve_case_insensitive(dj.config['path.raw_data'], relative_path)
-        break
+        relative_path = f['file_path'].replace('\\', '/')
+        paths.append(_resolve_case_insensitive(dj.config['path.raw_data'], relative_path))
+        row = thermal_rows.get(f['video_file_idx'])
+        thermal_params.append(None if row is None else dict(
+            raw_scale=float(row['raw_scale']), raw_offset=float(row['raw_offset']),
+            thermal_cols=tuple(int(c) for c in row['frame_layout']['thermal_cols'])))
+        n = len(f['frame_times'])
+        file_idx.append(np.full(n, pos))
+        abs_idx.append(np.arange(n))
+        times.append(np.asarray(f['frame_times'], float))
+    file_idx, abs_idx, times = (np.concatenate(a) for a in (file_idx, abs_idx, times))
+    order = np.argsort(times, kind='stable')
+    return dict(video_file_paths=paths, thermal_params=thermal_params, frame_file_idx=file_idx[order],
+                frame_abs_indices=abs_idx[order], frame_session_times=times[order])
 
-    if current_file_idx is None:
-        raise RuntimeError(f"No video found for camera '{camera_name}' in any of the requested trials.")
 
-    file_frame_times = (videography.VideoFileFrameTimes() & key & {
-        'device': camera_name, 'video_file_idx': current_file_idx}).fetch1('frame_times')
-    return video_file_path, file_frame_times
+def _camera_frame_window(frames, t_video_start, t_video_end, suffix=''):
+    """The frames of _camera_frames() within [t_video_start, t_video_end], as data-dict entries."""
+    mask = (frames['frame_session_times'] >= t_video_start) & (frames['frame_session_times'] <= t_video_end)
+    if not mask.any():
+        raise RuntimeError('No video frames in the requested time window.')
+    return {
+        'video_file_paths' + suffix: frames['video_file_paths'],
+        'thermal_params' + suffix: frames['thermal_params'],
+        # first file of the window, kept for older callers that expect a single file
+        'video_file_path' + suffix: frames['video_file_paths'][frames['frame_file_idx'][mask][0]],
+        'frame_file_idx' + suffix: frames['frame_file_idx'][mask],
+        'frame_abs_indices' + suffix: frames['frame_abs_indices'][mask],
+        'frame_session_times' + suffix: frames['frame_session_times'][mask],
+    }
 
 
-def _camera_frame_window(file_frame_times, t_video_start, t_video_end):
-    frame_mask = (file_frame_times >= t_video_start) & (file_frame_times <= t_video_end)
-    frame_abs_indices = np.where(frame_mask)[0]         # absolute frame numbers for cv2
-    frame_session_times = file_frame_times[frame_mask]  # session-relative timestamps
-    return frame_abs_indices, frame_session_times
+def is_thermal_camera(data, slot=1):
+    """True if the data's camera in slot 1 or 2 (camera_name / camera_name_2) is a thermal camera."""
+    params = data.get('thermal_params' if slot == 1 else 'thermal_params_2')
+    return bool(params) and any(p is not None for p in params)
+
+
+class _CameraReader:
+    """Sequential frame reader over one camera's video files (see _camera_frames).
+
+    read(file_idx, abs_frame) returns the frame ready for _prepare_frame: a BGR uint8 image for
+    ordinary cameras, or a float32 temperature image (°C) - just the radiometric half of the
+    sensor frame - for thermal cameras. Keeps the current file open and reads forward instead of
+    seeking whenever it can (see _advance_to_frame).
+    """
+
+    def __init__(self, video_file_paths, thermal_params):
+        self.paths = video_file_paths
+        self.thermal_params = thermal_params
+        self.cap, self.file_idx, self.pos = None, None, None
+
+    def read(self, file_idx, abs_frame):
+        file_idx, abs_frame = int(file_idx), int(abs_frame)
+        thermal = self.thermal_params[file_idx]
+        if file_idx != self.file_idx:
+            self.release()
+            self.cap = cv2.VideoCapture(self.paths[file_idx])
+            if not self.cap.isOpened():
+                raise RuntimeError(f"Could not open video file: {self.paths[file_idx]}")
+            if thermal is not None:
+                # thermal videos are 16-bit grayscale (ffv1 gray16le): keep the raw values
+                self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            self.file_idx = file_idx
+        _advance_to_frame(self.cap, self.pos, abs_frame)
+        ret, frame = self.cap.read()
+        self.pos = abs_frame + 1 if ret else None
+        if not ret:
+            raise RuntimeError(f"Could not read frame {abs_frame} from video file: {self.paths[file_idx]}")
+        if thermal is not None:
+            c0, c1 = thermal['thermal_cols']
+            frame = frame[:, c0:c1].astype(np.float32) * thermal['raw_scale'] + thermal['raw_offset']
+        return frame
+
+    def release(self):
+        if self.cap is not None:
+            self.cap.release()
+        self.cap, self.file_idx, self.pos = None, None, None
+
+
+def _camera_reader(data, slot=1):
+    suffix = '' if slot == 1 else '_2'
+    return _CameraReader(data['video_file_paths' + suffix], data['thermal_params' + suffix])
 
 
 def load_trial_video_data(subject_id, session, block, trial_start, trial_end, camera_name,
@@ -243,19 +316,22 @@ def load_trial_video_data(subject_id, session, block, trial_start, trial_end, ca
     lp_shifted        = all_lickport_pos - np.min(all_lickport_pos)
     all_lickport_norm = lp_shifted / np.max(np.abs(lp_shifted))
 
-    # --- video: use full VideoFileFrameTimes to support padding ---
-    video_file_path, file_frame_times = _camera_video_file(videography, dj, key, camera_name, trials_needed)
+    # --- video: every file of the camera, so padding and multi-file trial ranges both work ---
+    frames = _camera_frames(videography, dj, key, camera_name)
+    file_frame_times = frames['frame_session_times']
 
     raw_t_end     = float((experiment.SessionTrial() & key & {'trial': int(trials_needed[-1])}).fetch1('trial_end_time'))
     t_video_start = max(float(trial_start_times[trials_needed[0]]) - pad_start, float(file_frame_times[0]))
     t_video_end   = min(raw_t_end + pad_end, float(file_frame_times[-1]))
 
-    frame_abs_indices, frame_session_times = _camera_frame_window(file_frame_times, t_video_start, t_video_end)
-
-    video_file_path_2, frame_abs_indices_2, frame_session_times_2 = None, None, None
+    video_entries = _camera_frame_window(frames, t_video_start, t_video_end)
     if camera_name_2:
-        video_file_path_2, file_frame_times_2 = _camera_video_file(videography, dj, key, camera_name_2, trials_needed)
-        frame_abs_indices_2, frame_session_times_2 = _camera_frame_window(file_frame_times_2, t_video_start, t_video_end)
+        video_entries.update(_camera_frame_window(
+            _camera_frames(videography, dj, key, camera_name_2), t_video_start, t_video_end, suffix='_2'))
+    else:
+        video_entries.update({k + '_2': None for k in (
+            'video_file_paths', 'thermal_params', 'video_file_path',
+            'frame_file_idx', 'frame_abs_indices', 'frame_session_times')})
 
     return dict(
         subject_id=subject_id, session=session, block=block,
@@ -270,31 +346,54 @@ def load_trial_video_data(subject_id, session, block, trial_start, trial_end, ca
         all_reward_t=all_reward_t, all_threshold_t=all_threshold_t, all_lick_t=all_lick_t,
         all_lickport_t=all_lickport_t, all_lickport_norm=all_lickport_norm,
         trial_periods=trial_periods,
-        video_file_path=video_file_path,
-        frame_abs_indices=frame_abs_indices, frame_session_times=frame_session_times,
-        video_file_path_2=video_file_path_2,
-        frame_abs_indices_2=frame_abs_indices_2, frame_session_times_2=frame_session_times_2,
+        **video_entries,
         t_video_start=t_video_start, t_video_end=t_video_end,
     )
 
 
 def _prepare_frame(bgr_frame, crop, clims, target_size=None):
-    """target_size, if given, is (width, height) in pixels to downscale the cropped frame to
+    """Cropped, resized RGB image in [0, 1]. bgr_frame is a BGR camera frame, or a 2D float
+    temperature image (°C) of a thermal camera, which is colored with THERMAL_CMAP between
+    clims (°C) - the same mapping the figure's colorbar shows.
+
+    target_size, if given, is (width, height) in pixels to downscale the cropped frame to
     before it's handed to imshow. Without this, imshow re-resamples the full camera-resolution
     array from scratch on every single draw() call (measured ~2.6x the cost of drawing an
     already-display-sized image), even though the displayed size never changes within a render -
     shrinking once here with cv2 (much faster than Agg's resampler) up front avoids paying that
     repeatedly. INTER_AREA is the appropriate/fast choice for shrinking (matches cv2 guidance for
     downscaling, avoiding the aliasing plain nearest/linear would introduce)."""
-    rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+    is_thermal = bgr_frame.ndim == 2
+    img = bgr_frame if is_thermal else cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
     cl, cr, ct, cb = crop
-    h, w = rgb.shape[:2]
-    rgb = rgb[ct: h - cb if cb else None,
+    h, w = img.shape[:2]
+    img = img[ct: h - cb if cb else None,
               cl: w - cr if cr else None]
-    if target_size is not None and target_size != (rgb.shape[1], rgb.shape[0]):
-        rgb = cv2.resize(rgb, target_size, interpolation=cv2.INTER_AREA)
+    if target_size is not None and target_size != (img.shape[1], img.shape[0]):
+        img = cv2.resize(np.ascontiguousarray(img), target_size, interpolation=cv2.INTER_AREA)
     lo, hi = clims
-    return np.clip((rgb.astype(float) - lo) / (hi - lo), 0, 1)
+    scaled = np.clip((img.astype(float) - lo) / (hi - lo), 0, 1)
+    if is_thermal:
+        return plt.get_cmap(THERMAL_CMAP)(scaled)[..., :3]
+    return scaled
+
+
+def _auto_clims(frame, clim_pct):
+    """Display range from percentiles of a frame: of its grayscale brightness for ordinary
+    cameras, of its temperatures (°C) for thermal cameras."""
+    values = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return np.percentile(values.flatten(), list(clim_pct))
+
+
+def _add_temperature_colorbar(fig, ax_img, clims, label):
+    """Colorbar next to a thermal image axis, for the THERMAL_CMAP/clims mapping _prepare_frame applies."""
+    from mpl_toolkits.axes_grid1 import make_axes_locatable
+    import matplotlib as mpl
+    cax = make_axes_locatable(ax_img).append_axes('right', size='4%', pad=0.08)
+    mappable = mpl.cm.ScalarMappable(norm=mpl.colors.Normalize(*clims), cmap=THERMAL_CMAP)
+    cbar = fig.colorbar(mappable, cax=cax)
+    cbar.set_label(label, fontsize=9)
+    cbar.ax.tick_params(labelsize=8)
 
 
 def _image_target_pixels(w_crop, h_crop, col_w_in, dpi):
@@ -374,8 +473,11 @@ class _VideoFrameArtists:
         # camera image(s) on the right, everything else (feedback/force-vs-time/target/current)
         # on the left - left needs real margin now (unlike when this edge only ever held a
         # borderless axis('off') image), so tick/axis labels on the left column aren't clipped
+        # a thermal image gets a temperature colorbar to its right: leave room for its ticks/label
+        has_thermal = video_frame.ndim == 2 or (has_cam2 and video_frame_2.ndim == 2)
+        right = 0.99 - (1.0 / fig_w if has_thermal else 0)
         gs_outer = plt.GridSpec(1, 2, figure=self.fig, width_ratios=[other_col_w, img_col_w],
-                                 left=0.05, right=0.99, top=0.97, bottom=0.06, wspace=0.3)
+                                 left=0.05, right=right, top=0.97, bottom=0.06, wspace=0.3)
         if has_cam2:
             gs_img = gs_outer[1].subgridspec(2, 1, height_ratios=[h_crop / w_crop, h_crop2 / w_crop2], hspace=0.08)
             ax_img = self.fig.add_subplot(gs_img[0])
@@ -402,11 +504,15 @@ class _VideoFrameArtists:
                               fontsize=11)
         else:
             ax_img.set_title(data['camera_name'], fontsize=9)
+        if video_frame.ndim == 2:
+            _add_temperature_colorbar(self.fig, ax_img, clims, self.labels['temperature'])
         self.im2 = None
         if has_cam2:
             self.im2 = ax_img_2.imshow(_prepare_frame(video_frame_2, self.crop_2, self.clims_2, self.img_target_size_2))
             ax_img_2.axis('off')
             ax_img_2.set_title(data['camera_name_2'], fontsize=9)
+            if video_frame_2.ndim == 2:
+                _add_temperature_colorbar(self.fig, ax_img_2, self.clims_2, self.labels['temperature'])
 
         # --- fully static: target LUT never changes within a block, so it's drawn once and
         # never touched again by update() - this is the panel that was previously getting
@@ -609,23 +715,19 @@ def make_trial_video_frame_figure(data, video_frame, t_now, crop, clims, tail_s=
                                lut_alpha=lut_alpha, dpi=dpi).fig
 
 
-def _read_last_frame(video_file_path, frame_index):
-    """Open video_file_path, seek to frame_index, and read it.
+def _read_last_frame(data, slot=1):
+    """Last frame of a camera's video window, ready for _prepare_frame (see _CameraReader).
 
     Raises a clear, file-naming error instead of letting a failed seek/read (wrong or missing
     file, corrupt file, frame index past the end, ...) surface later as OpenCV's cryptic
     "cvtColor: !_src.empty()" assertion.
     """
-    cap = cv2.VideoCapture(video_file_path)
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(f"Could not open video file: {video_file_path}")
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
-    ret, frame = cap.read()
-    cap.release()
-    if not ret:
-        raise RuntimeError(f"Could not read frame {frame_index} from video file: {video_file_path}")
-    return frame
+    suffix = '' if slot == 1 else '_2'
+    reader = _camera_reader(data, slot)
+    try:
+        return reader.read(data['frame_file_idx' + suffix][-1], data['frame_abs_indices' + suffix][-1])
+    finally:
+        reader.release()
 
 
 def preview_last_frame(data, crop, clim_pct=(0, 95), tail_s=5, force_axis_limit=10.0, lang='en',
@@ -633,21 +735,20 @@ def preview_last_frame(data, crop, clim_pct=(0, 95), tail_s=5, force_axis_limit=
     """Preview figure for the last frame of the video window; also returns the raw frame(s) and
     clims (each camera's own brightness scaling, computed independently, since two different
     physical cameras rarely share the same brightness distribution) so the same scaling can be
-    reused for the full render.
+    reused for the full render. For a thermal camera the frame is its temperature image and
+    clims are temperatures (°C), percentiles of that frame's temperatures.
 
     If data has a second camera (camera_name_2), its last frame is fetched too and returned as
     last_frame_2 with its own clims_2 (both None otherwise); crop_2 only matters when a second
     camera is present.
     """
-    last_frame = _read_last_frame(data['video_file_path'], data['frame_abs_indices'][-1])
-    gray  = cv2.cvtColor(last_frame, cv2.COLOR_BGR2GRAY)
-    clims = np.percentile(gray.flatten(), list(clim_pct))
+    last_frame = _read_last_frame(data)
+    clims = _auto_clims(last_frame, clim_pct)
 
     last_frame_2, clims_2 = None, None
     if data.get('camera_name_2'):
-        last_frame_2 = _read_last_frame(data['video_file_path_2'], data['frame_abs_indices_2'][-1])
-        gray_2 = cv2.cvtColor(last_frame_2, cv2.COLOR_BGR2GRAY)
-        clims_2 = np.percentile(gray_2.flatten(), list(clim_pct))
+        last_frame_2 = _read_last_frame(data, slot=2)
+        clims_2 = _auto_clims(last_frame_2, clim_pct)
 
     fig = make_trial_video_frame_figure(data, last_frame, data['frame_session_times'][-1],
                                          crop, clims, tail_s=tail_s, force_axis_limit=force_axis_limit,
@@ -711,7 +812,7 @@ def _render_frame_chunk(data, crop, clims, tail_s, force_axis_limit, lang, crop_
                          lut_alpha, dpi, tmp_dir, video_fps, chunk_specs):
     """Render one contiguous run of output frames to numbered PNGs in tmp_dir.
 
-    chunk_specs: list of (frame_i, abs_frame, t_now, abs_frame_2_or_None), frame_i being the
+    chunk_specs: list of (frame_i, (file_idx, abs_frame), t_now, (file_idx_2, abs_frame_2) or None), frame_i being the
     frame's position in the *whole* render (not just this chunk) so its PNG filename slots into
     the single final frame_%05d.png sequence ffmpeg stitches, regardless of which worker made it.
 
@@ -722,24 +823,21 @@ def _render_frame_chunk(data, crop, clims, tail_s, force_axis_limit, lang, crop_
     read-only) so this needs no coordination with other workers beyond disjoint frame_i ranges.
     """
     has_cam2 = bool(data.get('camera_name_2'))
-    cap  = cv2.VideoCapture(data['video_file_path'])
-    cap2 = cv2.VideoCapture(data['video_file_path_2']) if has_cam2 else None
-    cam1_pos, cam2_pos = None, None
+    reader = _camera_reader(data)
+    reader_2 = _camera_reader(data, slot=2) if has_cam2 else None
     artists = None
     n_written = 0
     try:
-        for frame_i, abs_frame, t_now, abs_frame_2 in chunk_specs:
-            _advance_to_frame(cap, cam1_pos, abs_frame)
-            ret, frame = cap.read()
-            cam1_pos = abs_frame + 1 if ret else None
-            if not ret:
+        for frame_i, frame_ref, t_now, frame_ref_2 in chunk_specs:
+            try:
+                frame = reader.read(*frame_ref)
+            except RuntimeError:
                 break
             frame_2 = None
-            if has_cam2 and abs_frame_2 is not None:
-                _advance_to_frame(cap2, cam2_pos, abs_frame_2)
-                ret2, frame_2 = cap2.read()
-                cam2_pos = abs_frame_2 + 1 if ret2 else None
-                if not ret2:
+            if has_cam2 and frame_ref_2 is not None:
+                try:
+                    frame_2 = reader_2.read(*frame_ref_2)
+                except RuntimeError:
                     frame_2 = None
             if artists is None:
                 artists = _VideoFrameArtists(data, frame, t_now, crop, clims, tail_s=tail_s,
@@ -756,9 +854,9 @@ def _render_frame_chunk(data, crop, clims, tail_s, force_axis_limit, lang, crop_
                                  pil_kwargs={'compress_level': 1})
             n_written += 1
     finally:
-        cap.release()
-        if cap2 is not None:
-            cap2.release()
+        reader.release()
+        if reader_2 is not None:
+            reader_2.release()
         if artists is not None:
             artists.close()
     return n_written
@@ -802,16 +900,13 @@ def render_trial_video(data, output_path, video_fps=20, playback_speed=1.0, crop
     pixel count each worker rasterizes per frame - bitrate only costs ffmpeg's final encode pass).
     """
     if clims is None:
-        last_frame = _read_last_frame(data['video_file_path'], data['frame_abs_indices'][-1])
-        gray = cv2.cvtColor(last_frame, cv2.COLOR_BGR2GRAY)
-        clims = np.percentile(gray.flatten(), list(clim_pct))
+        clims = _auto_clims(_read_last_frame(data), clim_pct)
 
     has_cam2 = bool(data.get('camera_name_2'))
     if has_cam2 and clims_2 is None:
-        last_frame_2 = _read_last_frame(data['video_file_path_2'], data['frame_abs_indices_2'][-1])
-        gray_2 = cv2.cvtColor(last_frame_2, cv2.COLOR_BGR2GRAY)
-        clims_2 = np.percentile(gray_2.flatten(), list(clim_pct))
+        clims_2 = _auto_clims(_read_last_frame(data, slot=2), clim_pct)
 
+    frame_file_idx      = data['frame_file_idx']
     frame_abs_indices   = data['frame_abs_indices']
     frame_session_times = data['frame_session_times']
     t_video_start = data['t_video_start']
@@ -820,6 +915,7 @@ def render_trial_video(data, output_path, video_fps=20, playback_speed=1.0, crop
     dt_real      = playback_speed / video_fps
     target_times = np.arange(t_video_start, t_video_end, dt_real)
     idxs         = np.searchsorted(frame_session_times, target_times).clip(0, len(frame_session_times) - 1)
+    selected_file  = frame_file_idx[idxs]
     selected_abs   = frame_abs_indices[idxs]
     selected_times = frame_session_times[idxs]
     n_out = len(selected_abs)
@@ -828,11 +924,12 @@ def render_trial_video(data, output_path, video_fps=20, playback_speed=1.0, crop
     if has_cam2:
         idxs_2 = np.searchsorted(data['frame_session_times_2'], target_times).clip(
             0, len(data['frame_session_times_2']) - 1)
+        selected_file_2 = data['frame_file_idx_2'][idxs_2]
         selected_abs_2 = data['frame_abs_indices_2'][idxs_2]
 
     chunk_specs = [
-        (frame_i, int(selected_abs[frame_i]), selected_times[frame_i],
-         int(selected_abs_2[frame_i]) if has_cam2 else None)
+        (frame_i, (int(selected_file[frame_i]), int(selected_abs[frame_i])), selected_times[frame_i],
+         (int(selected_file_2[frame_i]), int(selected_abs_2[frame_i])) if has_cam2 else None)
         for frame_i in range(n_out)
     ]
     n_workers = max(1, n_workers or int(os.cpu_count()/2) or 1)
