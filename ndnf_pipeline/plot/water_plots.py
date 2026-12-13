@@ -1,9 +1,10 @@
-"""Plots for the Water Status / Water Plan GUI tabs (see ndnf_pipeline.utils.water_restriction_model)."""
+"""Plots for the Water Restriction / Water Status / Water Plan / Environment GUI tabs (see ndnf_pipeline.utils.water_restriction_model)."""
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from ndnf_pipeline.utils.water_restriction_model import MAX_HOURS_WITHOUT_WATER, MAX_WATER_ML, STATUS_COLORS, MODELS
+from ndnf_pipeline.utils.water_restriction_model import (MAX_HOURS_WITHOUT_WATER, MAX_WATER_ML, STATUS_COLORS, MODELS,
+                                                         behavior_by_epoch)
 
 
 def plot_hours_since_water(status, max_hours=MAX_HOURS_WITHOUT_WATER, highlight=None, now=None):
@@ -142,9 +143,35 @@ def _draw_predictions(ax_rel, ax_g, pred, g, x_axis, color, baseline, x_min=None
                            lw=1.6, zorder=4)
 
 
+def _draw_behavior(ax, meas, behavior, epochs, colors, highlight, x_axis, last_days):
+    """Rewarded trials per day (filled, left axis) and time on the task (open squares, right axis)."""
+    b = behavior_by_epoch(meas, behavior, epochs)
+    if last_days is not None:
+        b = b[b['start'] >= pd.Timestamp.now() - pd.Timedelta(days=last_days)]
+    ax_time = ax.twinx()
+    for epoch in epochs:
+        g = b[b['epoch'] == epoch]
+        if not len(g):
+            continue
+        x = g['start'] if x_axis == 'date' else g['days_on_wr']
+        c = colors[epoch]
+        lw, ms = (2.6, 5) if epoch in highlight else (1.4, 3.5)
+        ax.plot(x, g['n_rewarded'], '-o', color=c, lw=lw * 0.7, ms=ms, zorder=3)
+        ax_time.plot(x, g['behavior_min'], ':s', color=c, lw=1, ms=ms + 1, mfc='white', mec=c, mew=1.2, zorder=3)
+    ax.set_ylabel('Rewarded trials / day (filled)')
+    ax_time.set_ylabel('Time on task (min / day, open)')
+    ax.set_ylim(bottom=0)
+    ax_time.set_ylim(bottom=0)
+    ax_time.spines[['top']].set_visible(False)
+    if not len(b):
+        ax.text(0.5, 0.5, 'No behavior sessions of the selected mice during WR in this time range', ha='center',
+                va='center', transform=ax.transAxes, color='gray')
+        ax_time.set_yticks([])
+
+
 def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=(85, 80), highlight=None,
-                     show_after_watering=True, predictions=None, model_label=None):
-    """Weight (% baseline), water drunk and weight (g) over time for the selected WR epochs.
+                     show_after_watering=True, predictions=None, model_label=None, behavior=None):
+    """Weight (% baseline), water drunk, weight (g) and, with `behavior`, the task over time for the selected WR epochs.
 
     meas: water_restriction_model.load_measurements(lab); epochs: e.g. ['M033 WR01', 'M034 WR01'].
     x_axis: 'date' or 'days' (days on water restriction). last_days: only the last N days (None = all).
@@ -152,11 +179,15 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
     weight after watering. Water: filled = total drunk, open = earned in the task.
     predictions: WaterPlanner.history_predictions(model, epochs) - drawn as open diamonds, joined to the
     actual weight by a dotted line; the forecast for the next weighing is joined to the latest weight (dashed).
+    behavior: water_restriction_model.load_behavior_days(experiment) - adds a bottom panel with the rewarded
+    trials (filled, left axis) and the time on the task (open, right axis) per day, within each WR epoch.
     """
     import matplotlib.dates as mdates
 
     highlight = set(highlight or [])
-    fig, axes = plt.subplots(3, 1, figsize=(13, 10), sharex=True, gridspec_kw={'height_ratios': [1.4, 1, 1]})
+    n_rows = 3 if behavior is None else 4
+    fig, axes = plt.subplots(n_rows, 1, figsize=(13, 10 if behavior is None else 12.5), sharex=True,
+                             gridspec_kw={'height_ratios': [1.4, 1, 1, 1][:n_rows]})
     if not epochs:
         axes[0].text(0.5, 0.5, 'Select one or more mice', ha='center', va='center', transform=axes[0].transAxes,
                      fontsize=12)
@@ -168,7 +199,8 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
         data = data[data['log_datetime'] >= pd.Timestamp.now() - pd.Timedelta(days=last_days)]
     cmap = plt.cm.tab10 if len(epochs) <= 10 else plt.cm.tab20
     colors = {e: cmap(i % cmap.N) for i, e in enumerate(epochs)}
-    ax_rel, ax_water, ax_g = axes
+    ax_rel, ax_water, ax_g = axes[:3]
+    ax_last = axes[-1]
 
     for epoch in epochs:
         g = data[data['epoch'] == epoch]
@@ -192,6 +224,9 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
         earned = g['water_earned'] > 0
         ax_water.scatter(x[earned], g.loc[earned, 'water_earned'], s=28, facecolor='white', edgecolor=c, lw=1.2,
                          zorder=4)
+
+    if behavior is not None:
+        _draw_behavior(axes[3], meas, behavior, epochs, colors, highlight, x_axis, last_days)
 
     lowest = min(reference_pct) if reference_pct else None
     for pct in reference_pct or []:
@@ -227,11 +262,11 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
     ax_water.set_ylim(bottom=0)
     if x_axis == 'date':
         locator = mdates.AutoDateLocator()
-        ax_g.xaxis.set_major_locator(locator)
-        ax_g.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
-        ax_g.set_xlabel('Date')
+        ax_last.xaxis.set_major_locator(locator)
+        ax_last.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+        ax_last.set_xlabel('Date')
     else:
-        ax_g.set_xlabel('Days on water restriction')
+        ax_last.set_xlabel('Days on water restriction')
     if ax_rel.get_legend_handles_labels()[0]:
         ax_rel.legend(loc='upper left', bbox_to_anchor=(1.03, 1.0), fontsize=8, frameon=False,
                       ncol=1 if len(epochs) <= 20 else 2)
@@ -240,3 +275,110 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
                     transform=ax_rel.transAxes)
     fig.tight_layout()
     return fig
+
+
+ENV_CHANNELS = [('Temperature', 'Temperature (°C)'), ('Humidity', 'Humidity (%)'), ('Light', 'Light (lux)')]
+
+
+def _short(text, n=48):
+    text = str(text)
+    return text if len(text) <= n else text[:n - 1] + '…'
+
+
+def plot_environment(readings, sensors, last_days=None, resample=None, show_range=True, light_log=False):
+    """Temperature, humidity and light over time for the selected sensors (one color per sensor).
+
+    readings: water_restriction_model.load_sensor_readings(environment) (hourly, local time, with placements).
+    last_days: only the last N days (None = all). resample: a pandas offset ('6h', 'D') to average over, or None
+    for hourly. show_range: shade the hourly min-max (hourly only). The legend gives each sensor's location in the
+    shown range (every location, with the date from which it applies, if the sensor was moved within it;
+    a dashed vertical line in the sensor's color marks each move).
+    """
+    import matplotlib.dates as mdates
+
+    fig, axes = plt.subplots(3, 1, figsize=(13, 10), sharex=True)
+    if not sensors:
+        axes[0].text(0.5, 0.5, 'Select one or more sensors', ha='center', va='center', transform=axes[0].transAxes,
+                     fontsize=12)
+        for ax in axes:
+            ax.set_axis_off()
+        return fig
+    data = readings[readings['sensor_id'].isin(sensors)]
+    t_min = pd.Timestamp.now() - pd.Timedelta(days=last_days) if last_days is not None else None
+    if t_min is not None:
+        data = data[data['local_time'] >= t_min]
+    cmap = plt.cm.tab10
+    colors = {s: cmap(i % cmap.N) for i, s in enumerate(sensors)}
+    any_data = False
+
+    for sensor in sensors:
+        d = data[data['sensor_id'] == sensor]
+        if not len(d):
+            continue
+        any_data = True
+        c = colors[sensor]
+        for ax, (channel, _) in zip(axes, ENV_CHANNELS):
+            ch = d[d['channel_name'] == channel].set_index('local_time').sort_index()
+            if not len(ch):
+                continue
+            ch = ch[['value_avg', 'value_min', 'value_max']].groupby(level=0).mean()
+            ch = ch.resample(resample).mean() if resample else ch.asfreq('h')   # gaps stay gaps
+            ax.plot(ch.index, ch['value_avg'], '-', color=c, lw=1.2, zorder=3)
+            if show_range and not resample:
+                ax.fill_between(ch.index, ch['value_min'], ch['value_max'], color=c, alpha=0.18, lw=0, zorder=2)
+        # placements within the shown range: listed in the legend, moves marked by a dashed line
+        segments = d.sort_values('local_time').drop_duplicates('placement_date')
+        if len(segments) == 1:
+            axes[0].plot([], [], '-', color=c, lw=2, label=f"{sensor}: {_short(segments['label'].iloc[0])}")
+        else:
+            axes[0].plot([], [], '-', color=c, lw=2, label=f'{sensor} (moved, dashed lines):')
+            for _, seg in segments.iterrows():
+                axes[0].plot([], [], ' ', label=f"    from {seg['local_time']:%Y-%m-%d}: {_short(seg['label'], 40)}")
+        for _, seg in segments.iloc[1:].iterrows():
+            for ax in axes:
+                ax.axvline(seg['local_time'], color=c, ls='--', lw=1, alpha=0.8, zorder=1)
+
+    for ax, (_, ylabel) in zip(axes, ENV_CHANNELS):
+        ax.set_ylabel(ylabel)
+        ax.grid(alpha=0.25)
+        ax.spines[['top', 'right']].set_visible(False)
+    if light_log:
+        axes[2].set_yscale('symlog', linthresh=1)
+    else:
+        axes[2].set_ylim(bottom=0)
+    avg = {None: 'hourly mean', '6h': '6-hour mean', 'D': 'daily mean'}.get(resample, f'{resample} mean')
+    axes[0].set_title(f'{avg}' + (' (band: hourly min-max)' if show_range and not resample else '')
+                      + '  ·  dashed line: sensor moved (locations in the legend)', fontsize=10, loc='left')
+    if any_data:
+        axes[0].legend(loc='upper left', bbox_to_anchor=(1.01, 1.0), fontsize=8, frameon=False)
+        if t_min is not None:
+            axes[-1].set_xlim(left=max(t_min, data['local_time'].min()))
+    else:
+        axes[0].text(0.5, 0.5, 'No readings of the selected sensors in this time range', ha='center', va='center',
+                     transform=axes[0].transAxes)
+    locator = mdates.AutoDateLocator()
+    axes[-1].xaxis.set_major_locator(locator)
+    axes[-1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+    axes[-1].set_xlabel('Local time')
+    fig.tight_layout()
+    return fig
+
+
+def sensor_table(readings, placements):
+    """One row per sensor: its current location (latest placement that has readings) and latest values."""
+    rows = []
+    for sensor, p in placements.groupby('sensor_id'):
+        r = readings[readings['sensor_id'] == sensor]
+        cur = (p[p['placement_date'] == r.sort_values('local_time')['placement_date'].iloc[-1]].iloc[0]
+               if len(r) else p.iloc[-1])
+        row = {'sensor': sensor, 'location': cur['location'], 'building': cur['building'], 'room': cur['room'],
+               'rig': cur['rig'] if isinstance(cur['rig'], str) else '', 'description': cur['location_description'],
+               'placed': f"{cur['placement_date']:%Y-%m-%d}"}
+        if len(r):
+            last_t = r['local_time'].max()
+            last = r[r['local_time'] == last_t].set_index('channel_name')['value_avg']
+            row['latest reading'] = f'{last_t:%Y-%m-%d %H:%M}'
+            for channel, unit in [('Temperature', '°C'), ('Humidity', '%'), ('Light', 'lux')]:
+                row[f'{channel} ({unit})'] = round(float(last[channel]), 1) if channel in last else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)

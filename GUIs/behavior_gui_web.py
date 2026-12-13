@@ -461,125 +461,6 @@ class BlockDetailTab:
         self.app.run_plot(work, self.pane)
 
 
-class SubjectTrendTab:
-    """Trial count / session length / hit rate across all sessions of the selected subject."""
-
-    title = "Subject Trend"
-
-    def __init__(self, app):
-        self.app = app
-        refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
-        refresh_btn.on_click(lambda e: self.refresh(force=True))
-        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
-        self.pane = make_plot_pane()
-        self.panel = pn.Column(pn.Row(refresh_btn, self.auto_refresh_cb), self.pane)
-
-    def on_subject_changed(self):
-        self.refresh()
-
-    def refresh(self, *_, force=False):
-        if not force and not self.auto_refresh_cb.value:
-            return
-        subject_id, _session = self.app.get_selected_subject_session()
-        if subject_id is None:
-            self.pane.object = None
-            return
-        from ndnf_pipeline.plot.behavior_plots import plot_subject_behavior_trend
-
-        def work():
-            return plot_subject_behavior_trend(self.app.experiment, subject_id)
-
-        self.app.run_plot(work, self.pane)
-
-
-class TrialsPerMouseTab:
-    """Trials-per-mouse bar chart plus overlaid per-session trends, for a selectable set of mice."""
-
-    title = "Trials per Mouse"
-
-    def __init__(self, app):
-        self.app = app
-        self._mice_loaded = False
-        self._mouse_guard = _Guard()
-
-        self.mouse_select = pn.widgets.MultiSelect(name="Mice to show", options=[], size=20, width=180)
-        self.mouse_select.param.watch(self._mouse_guard.wrap(lambda e: self.refresh()), "value")
-        all_btn = pn.widgets.Button(name="All", width=70)
-        none_btn = pn.widgets.Button(name="None", width=70)
-        reload_btn = pn.widgets.Button(name="Reload mouse list", width=160)
-        refresh_btn = pn.widgets.Button(name="Refresh", width=90)
-        all_btn.on_click(lambda e: self.select_all())
-        none_btn.on_click(lambda e: self.select_none())
-        reload_btn.on_click(lambda e: self.reload_mice())
-        refresh_btn.on_click(lambda e: self.refresh(force=True))
-        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
-
-        self.bar_pane = make_plot_pane()
-        self.trend_pane = make_plot_pane()
-
-        left = pn.Column(self.mouse_select, pn.Row(all_btn, none_btn), reload_btn,
-                          pn.Row(refresh_btn, self.auto_refresh_cb), width=200)
-        right = pn.Column(
-            pn.pane.Markdown("**Total trials** (selected mice, or all mice if none selected)"),
-            self.bar_pane,
-            pn.pane.Markdown("**Session trends** (selected mice, color-coded)"),
-            self.trend_pane,
-        )
-        self.panel = pn.Row(left, right)
-
-    def on_subject_changed(self):
-        # the mouse list only needs populating once a connection is established
-        if not self._mice_loaded:
-            self.reload_mice()
-
-    def reload_mice(self):
-        if self.app.lab is None or self.app.experiment is None:
-            return
-        try:
-            mouse_ids = sorted(self.app.lab.Subject.fetch("subject_id").tolist())
-            trial_nums = [len(self.app.experiment.SessionTrial() & {"subject_id": m}) for m in mouse_ids]
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        previously_selected = set(self.get_selected_mice())
-        mice_with_trials = [m for m, n in zip(mouse_ids, trial_nums) if n > 0]
-        with self._mouse_guard:
-            self.mouse_select.options = mice_with_trials
-            self.mouse_select.value = [m for m in mice_with_trials if m in previously_selected]
-        self._mice_loaded = True
-        self.refresh()
-
-    def select_all(self):
-        with self._mouse_guard:
-            self.mouse_select.value = list(self.mouse_select.options)
-        self.refresh()
-
-    def select_none(self):
-        with self._mouse_guard:
-            self.mouse_select.value = []
-        self.refresh()
-
-    def get_selected_mice(self):
-        return list(self.mouse_select.value)
-
-    def refresh(self, *_, force=False):
-        if not force and not self.auto_refresh_cb.value:
-            return
-        if self.app.lab is None or self.app.experiment is None:
-            return
-        selected = self.get_selected_mice()
-        from ndnf_pipeline.plot.behavior_plots import plot_trials_per_mouse, plot_subject_behavior_trends
-
-        def work_bar():
-            return plot_trials_per_mouse(self.app.lab, self.app.experiment, subject_ids=selected or None)
-
-        def work_trend():
-            return plot_subject_behavior_trends(self.app.experiment, selected)
-
-        self.app.run_plot(work_bar, self.bar_pane)
-        self.app.run_plot(work_trend, self.trend_pane)
-
-
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
 
 
@@ -634,13 +515,15 @@ class _SharedWRSelection:
 
 
 class WaterRestrictionTab(_SharedWRSelection):
-    """Weight and water over time for the selected WR epochs (mice); the top-bar subject is drawn thicker."""
+    """Weight, water and behavior (rewarded trials, time on task) over time for the selected WR epochs (mice);
+    the top-bar subject is drawn thicker."""
 
     title = "Water Restriction"
 
     def __init__(self, app):
         self.app = app
         self.meas = None
+        self.behavior = None   # load_behavior_days: rewarded trials and time on task per subject and day
         self._guard = _Guard()
         self.institute_select = pn.widgets.Select(name="Institute", options=["KOKI", "All"], value="KOKI", width=180)
         self.ended_cb = pn.widgets.Checkbox(name="Include ended WR epochs", value=False)
@@ -685,12 +568,17 @@ class WaterRestrictionTab(_SharedWRSelection):
     def reload(self, force=False):
         if self.app.lab is None:
             return
-        from ndnf_pipeline.utils.water_restriction_model import load_measurements
+        from ndnf_pipeline.utils.water_restriction_model import load_measurements, load_behavior_days
         try:
             self.meas = load_measurements(self.app.lab)
         except Exception as exc:
             self.app.report_error(exc)
             return
+        try:
+            self.behavior = load_behavior_days(self.app.experiment) if self.app.experiment is not None else None
+        except Exception as exc:   # the weight/water plots still work without the behavior panel
+            self.behavior = None
+            self.app.report_error(exc)
         self.reload_mice()
 
     def reload_mice(self):
@@ -744,7 +632,8 @@ class WaterRestrictionTab(_SharedWRSelection):
                                     last_days=WR_RANGES[self.range_select.value],
                                     highlight=[e for e in epochs if e.split()[0] == subject_id],
                                     show_after_watering=self.after_cb.value,
-                                    predictions=predictions, model_label=self._models[model][0])
+                                    predictions=predictions, model_label=self._models[model][0],
+                                    behavior=self.behavior)
 
         self.app.run_plot(work, self.pane)
 
@@ -976,6 +865,98 @@ class WaterPlanTab(_SharedWRSelection):
 
         def work():
             return plot_water_plan(p, model, epochs, target, hours, days, weights=weights, water_per_day=water)
+
+        self.app.run_plot(work, self.pane)
+
+
+# ---------------------------------------------------------------------------
+# environment tab
+# ---------------------------------------------------------------------------
+
+ENV_RANGES = {"Last 2 days": 2, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30, "Last 90 days": 90,
+              "All": None}
+ENV_AVERAGING = {"Hourly": None, "6 hours": "6h", "Daily": "D"}
+
+
+class EnvironmentTab:
+    """Temperature, humidity and light of the environment sensors over time; the list and the legend give each
+    sensor's location, the table below its current placement and latest reading. Loaded when first shown."""
+
+    title = "Environment"
+
+    def __init__(self, app):
+        self.app = app
+        self.readings = None
+        self.placements = None
+        self._guard = _Guard()
+        self.sensor_select = pn.widgets.MultiSelect(name="Sensors (current location)", options={}, size=12, width=300)
+        all_btn = pn.widgets.Button(name="All", width=70)
+        none_btn = pn.widgets.Button(name="None", width=70)
+        all_btn.on_click(lambda e: self._select(list(self.sensor_select.options.values())))
+        none_btn.on_click(lambda e: self._select([]))
+        reload_btn = pn.widgets.Button(name="Reload data", width=300)
+        reload_btn.on_click(lambda e: self.reload())
+
+        self.range_select = pn.widgets.Select(name="Time range", options=list(ENV_RANGES), value="Last 7 days", width=140)
+        self.avg_select = pn.widgets.Select(name="Averaging", options=list(ENV_AVERAGING), value="Hourly", width=110)
+        self.band_cb = pn.widgets.Checkbox(name="Hourly min-max band", value=True)
+        self.log_light_cb = pn.widgets.Checkbox(name="Log light axis", value=False)
+        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
+        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        for w in (self.sensor_select, self.range_select, self.avg_select, self.band_cb, self.log_light_cb):
+            w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
+
+        self.pane = make_plot_pane()
+        self.table = pn.pane.DataFrame(None, index=False, sizing_mode="stretch_width")
+        left = pn.Column(self.sensor_select, pn.Row(all_btn, none_btn), reload_btn, width=320)
+        controls = pn.Row(self.range_select, self.avg_select, self.band_cb, self.log_light_cb, refresh_btn,
+                          self.auto_refresh_cb)
+        self.panel = pn.Row(left, pn.Column(controls, self.pane, self.table))
+
+    def on_shown(self):
+        if self.readings is None:
+            self.reload()
+
+    def reload(self):
+        if self.app.lab is None:
+            return
+        from ndnf_pipeline import environment
+        from ndnf_pipeline.utils.water_restriction_model import load_placements, load_sensor_readings
+        from ndnf_pipeline.plot.water_plots import sensor_table
+        try:
+            self.placements = load_placements(environment)
+            self.readings = load_sensor_readings(environment, placements=self.placements)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        table = sensor_table(self.readings, self.placements)
+        self.table.object = table
+        options = ({f"{r.sensor}  {r.room}: {r.description}": r.sensor for r in table.itertuples(index=False)}
+                   if len(table) else {})
+        previous = set(self.sensor_select.value)
+        with self._guard:
+            self.sensor_select.options = options
+            self.sensor_select.value = [v for v in options.values() if not previous or v in previous]
+        self.refresh()
+
+    def _select(self, sensors):
+        with self._guard:
+            self.sensor_select.value = sensors
+        self.refresh()
+
+    def refresh(self, *_, force=False):
+        if not force and not self.auto_refresh_cb.value:
+            return
+        if self.readings is None:
+            return
+        from ndnf_pipeline.plot.water_plots import plot_environment
+        sensors = list(self.sensor_select.value)
+
+        def work():
+            return plot_environment(self.readings, sensors, last_days=ENV_RANGES[self.range_select.value],
+                                    resample=ENV_AVERAGING[self.avg_select.value], show_range=self.band_cb.value,
+                                    light_log=self.log_light_cb.value)
 
         self.app.run_plot(work, self.pane)
 
@@ -1501,15 +1482,13 @@ class BehaviorGUI:
 
         self.session_overview_tab = SessionOverviewTab(self)
         self.block_detail_tab = BlockDetailTab(self)
-        self.subject_trend_tab = SubjectTrendTab(self)
-        self.trials_per_mouse_tab = TrialsPerMouseTab(self)
         self.water_restriction_tab = WaterRestrictionTab(self)
         self.water_status_tab = WaterStatusTab(self)
         self.water_plan_tab = WaterPlanTab(self)
+        self.environment_tab = EnvironmentTab(self)
         self.video_generation_tab = VideoGenerationTab(self)
-        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
-                      self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
-                      self.water_plan_tab, self.video_generation_tab)
+        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.water_restriction_tab,
+                      self.water_status_tab, self.water_plan_tab, self.environment_tab, self.video_generation_tab)
 
         self.tabs_widget = pn.Tabs(*[(t.title, t.panel) for t in self._tabs], dynamic=False)
         # the video tab inherits its block/trial selection from Block Detail, which can change
@@ -1531,6 +1510,8 @@ class BehaviorGUI:
     def _on_tab_changed(self, event):
         if self._tabs[event.new] in (self.water_restriction_tab, self.water_plan_tab):
             self._tabs[event.new].apply_shared()
+        if self._tabs[event.new] is self.environment_tab:
+            self.environment_tab.on_shown()
         if self._tabs[event.new] is self.video_generation_tab:
             self.video_generation_tab.sync_from_block_detail()
 
@@ -1672,7 +1653,7 @@ class BehaviorGUI:
 
     def get_selected_subject_session(self):
         """Subject + the "primary" (first) selected session, for tabs that only need one -
-        Subject Trend / Trials per Mouse / Water Restriction use just the subject, and the
+        Water Restriction / Water Status use just the subject, and the
         shared sample-interval hint falls back to this when Block Detail has no block picked."""
         subject_id = self.subject_select.value or None
         sessions = self.get_selected_sessions()

@@ -463,134 +463,6 @@ class BlockDetailTab(ttk.Frame):
         self.app.run_plot(work, self.panel)
 
 
-class SubjectTrendTab(ttk.Frame):
-    """Trial count / session length / hit rate across all sessions of the selected subject."""
-
-    def __init__(self, master, app):
-        super().__init__(master)
-        self.app = app
-        controls = ttk.Frame(self)
-        controls.pack(fill="x", padx=5, pady=5)
-        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left")
-        self.auto_refresh_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
-        self.panel = PlotPanel(self)
-        self.panel.pack(fill="both", expand=True)
-
-    def on_subject_changed(self):
-        self.refresh()
-
-    def refresh(self, force=False):
-        if not force and not self.auto_refresh_var.get():
-            return
-        subject_id, _ = self.app.get_selected_subject_session()
-        if subject_id is None:
-            self.panel.clear()
-            return
-        from ndnf_pipeline.plot.behavior_plots import plot_subject_behavior_trend
-
-        def work():
-            return plot_subject_behavior_trend(self.app.experiment, subject_id)
-
-        self.app.run_plot(work, self.panel)
-
-
-class TrialsPerMouseTab(ttk.Frame):
-    """Trials-per-mouse bar chart plus overlaid per-session trends, for a selectable set of mice."""
-
-    def __init__(self, master, app):
-        super().__init__(master)
-        self.app = app
-        self._mice_loaded = False
-
-        left = ttk.Frame(self)
-        left.pack(side="left", fill="y", padx=(5, 0), pady=5)
-        ttk.Label(left, text="Mice to show:").pack(anchor="w")
-        list_frame = ttk.Frame(left)
-        list_frame.pack(fill="y", expand=True)
-        self.mouse_listbox = tk.Listbox(list_frame, selectmode="extended", exportselection=False,
-                                         width=16, height=22)
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.mouse_listbox.yview)
-        self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
-        self.mouse_listbox.pack(side="left", fill="y")
-        scrollbar.pack(side="left", fill="y")
-        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.app.debounce(self.mouse_listbox, self.refresh))
-
-        button_row = ttk.Frame(left)
-        button_row.pack(fill="x", pady=(5, 0))
-        ttk.Button(button_row, text="All", command=self.select_all).pack(side="left")
-        ttk.Button(button_row, text="None", command=self.select_none).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload mouse list", command=self.reload_mice).pack(fill="x", pady=(5, 0))
-        refresh_row = ttk.Frame(left)
-        refresh_row.pack(fill="x", pady=(5, 0))
-        ttk.Button(refresh_row, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left")
-        self.auto_refresh_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(refresh_row, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
-
-        right = ttk.Frame(self)
-        right.pack(side="left", fill="both", expand=True)
-        bar_frame = ttk.LabelFrame(right, text="Total trials (selected mice, or all mice if none selected)")
-        bar_frame.pack(fill="both", expand=True, padx=5, pady=(5, 2))
-        self.bar_panel = PlotPanel(bar_frame)
-        self.bar_panel.pack(fill="both", expand=True)
-        trend_frame = ttk.LabelFrame(right, text="Session trends (selected mice, color-coded)")
-        trend_frame.pack(fill="both", expand=True, padx=5, pady=(2, 5))
-        self.trend_panel = PlotPanel(trend_frame)
-        self.trend_panel.pack(fill="both", expand=True)
-
-    def on_subject_changed(self):
-        # the mouse list only needs populating once a connection is established
-        if not self._mice_loaded:
-            self.reload_mice()
-
-    def reload_mice(self):
-        if self.app.lab is None or self.app.experiment is None:
-            return
-        try:
-            mouse_ids = sorted(self.app.lab.Subject.fetch("subject_id").tolist())
-            trial_nums = [len(self.app.experiment.SessionTrial() & {"subject_id": m}) for m in mouse_ids]
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        previously_selected = set(self.get_selected_mice())
-        mice_with_trials = [m for m, n in zip(mouse_ids, trial_nums) if n > 0]
-        self.mouse_listbox.delete(0, "end")
-        for i, m in enumerate(mice_with_trials):
-            self.mouse_listbox.insert("end", m)
-            if m in previously_selected:
-                self.mouse_listbox.selection_set(i)
-        self._mice_loaded = True
-        self.refresh()
-
-    def select_all(self):
-        self.mouse_listbox.selection_set(0, "end")
-        self.refresh()
-
-    def select_none(self):
-        self.mouse_listbox.selection_clear(0, "end")
-        self.refresh()
-
-    def get_selected_mice(self):
-        return [self.mouse_listbox.get(i) for i in self.mouse_listbox.curselection()]
-
-    def refresh(self, force=False):
-        if not force and not self.auto_refresh_var.get():
-            return
-        if self.app.lab is None or self.app.experiment is None:
-            return
-        selected = self.get_selected_mice()
-        from ndnf_pipeline.plot.behavior_plots import plot_trials_per_mouse, plot_subject_behavior_trends
-
-        def work_bar():
-            return plot_trials_per_mouse(self.app.lab, self.app.experiment, subject_ids=selected or None)
-
-        def work_trend():
-            return plot_subject_behavior_trends(self.app.experiment, selected)
-
-        self.app.run_plot(work_bar, self.bar_panel)
-        self.app.run_plot(work_trend, self.trend_panel)
-
-
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
 
 
@@ -640,12 +512,14 @@ class _SharedWRSelection:
 
 
 class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
-    """Weight and water over time for the selected WR epochs (mice); the top-bar subject is drawn thicker."""
+    """Weight, water and behavior (rewarded trials, time on task) over time for the selected WR epochs (mice);
+    the top-bar subject is drawn thicker."""
 
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
         self.meas = None
+        self.behavior = None   # load_behavior_days: rewarded trials and time on task per subject and day
 
         left = ttk.Frame(self)
         left.pack(side="left", fill="y", padx=(5, 0), pady=5)
@@ -732,12 +606,17 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
     def reload(self):
         if self.app.lab is None:
             return
-        from ndnf_pipeline.utils.water_restriction_model import load_measurements
+        from ndnf_pipeline.utils.water_restriction_model import load_measurements, load_behavior_days
         try:
             self.meas = load_measurements(self.app.lab)
         except Exception as exc:
             self.app.report_error(exc)
             return
+        try:
+            self.behavior = load_behavior_days(self.app.experiment) if self.app.experiment is not None else None
+        except Exception as exc:   # the weight/water plots still work without the behavior panel
+            self.behavior = None
+            self.app.report_error(exc)
         self.reload_mice()
 
     def reload_mice(self):
@@ -784,7 +663,8 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
             return plot_wr_overview(self.meas, epochs, x_axis=self.x_var.get(), last_days=WR_RANGES[self.range_var.get()],
                                     highlight=[e for e in epochs if e.split()[0] == subject_id],
                                     show_after_watering=self.after_var.get(),
-                                    predictions=predictions, model_label=self._models[model][0])
+                                    predictions=predictions, model_label=self._models[model][0],
+                                    behavior=self.behavior)
 
         self.app.run_plot(work, self.panel)
 
@@ -1083,6 +963,122 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
 
         def work():
             return plot_water_plan(p, model, epochs, target, hours, days, weights=weights, water_per_day=water)
+
+        self.app.run_plot(work, self.panel)
+
+
+ENV_RANGES = {"Last 2 days": 2, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30, "Last 90 days": 90,
+              "All": None}
+ENV_AVERAGING = {"Hourly": None, "6 hours": "6h", "Daily": "D"}
+
+
+class EnvironmentTab(ttk.Frame):
+    """Temperature, humidity and light of the environment sensors over time; the list and the legend give each
+    sensor's location, the table below its current placement and latest reading. Loaded when first shown."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.readings = None
+        self.placements = None
+        self._sensor_ids = []
+
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y", padx=(5, 0), pady=5)
+        ttk.Label(left, text="Sensors (current location):").pack(anchor="w")
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="y", expand=True)
+        self.sensor_listbox = tk.Listbox(list_frame, selectmode="extended", exportselection=False, width=34, height=22)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.sensor_listbox.yview)
+        self.sensor_listbox.configure(yscrollcommand=scrollbar.set)
+        self.sensor_listbox.pack(side="left", fill="y")
+        scrollbar.pack(side="left", fill="y")
+        self.sensor_listbox.bind("<<ListboxSelect>>", lambda e: self.app.debounce(self.sensor_listbox, self.refresh))
+        button_row = ttk.Frame(left)
+        button_row.pack(fill="x", pady=(5, 0))
+        ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
+        ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
+        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.reload)).pack(fill="x", pady=(5, 0))
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True)
+        controls = ttk.Frame(right)
+        controls.pack(fill="x", padx=5, pady=5)
+        ttk.Label(controls, text="Time range:").pack(side="left")
+        self.range_var = tk.StringVar(value="Last 7 days")
+        time_range = ttk.Combobox(controls, textvariable=self.range_var, values=list(ENV_RANGES), width=12,
+                                  state="readonly")
+        time_range.pack(side="left", padx=(2, 0))
+        time_range.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(controls, text="Averaging:").pack(side="left", padx=(12, 2))
+        self.avg_var = tk.StringVar(value="Hourly")
+        averaging = ttk.Combobox(controls, textvariable=self.avg_var, values=list(ENV_AVERAGING), width=8,
+                                 state="readonly")
+        averaging.pack(side="left")
+        averaging.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.band_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Hourly min-max band", variable=self.band_var,
+                        command=self.refresh).pack(side="left", padx=(12, 0))
+        self.log_light_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls, text="Log light axis", variable=self.log_light_var,
+                        command=self.refresh).pack(side="left", padx=(12, 0))
+        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left", padx=(12, 0))
+        self.auto_refresh_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
+        table_frame, self.tree = _scrolled_tree(right, height=4)
+        table_frame.pack(side="bottom", fill="x", padx=5, pady=(2, 5))
+        self.panel = PlotPanel(right)
+        self.panel.pack(fill="both", expand=True)
+
+    def on_shown(self):
+        if self.readings is None:
+            self.reload()
+
+    def reload(self):
+        if self.app.lab is None:
+            return
+        from ndnf_pipeline import environment
+        from ndnf_pipeline.utils.water_restriction_model import load_placements, load_sensor_readings
+        from ndnf_pipeline.plot.water_plots import sensor_table
+        try:
+            self.placements = load_placements(environment)
+            self.readings = load_sensor_readings(environment, placements=self.placements)
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        table = sensor_table(self.readings, self.placements)
+        _fill_tree(self.tree, table)
+        previous = set(self.get_selected_sensors())
+        self._sensor_ids = table["sensor"].tolist() if len(table) else []
+        self.sensor_listbox.delete(0, "end")
+        for i, row in enumerate(table.itertuples(index=False)):
+            self.sensor_listbox.insert("end", f"{row.sensor}  {row.room}: {row.description}")
+            if not previous or row.sensor in previous:
+                self.sensor_listbox.selection_set(i)
+        self.refresh()
+
+    def _select(self, all_):
+        if all_:
+            self.sensor_listbox.selection_set(0, "end")
+        else:
+            self.sensor_listbox.selection_clear(0, "end")
+        self.refresh()
+
+    def get_selected_sensors(self):
+        return [self._sensor_ids[i] for i in self.sensor_listbox.curselection() if i < len(self._sensor_ids)]
+
+    def refresh(self, force=False):
+        if not force and not self.auto_refresh_var.get():
+            return
+        if self.readings is None:
+            return
+        from ndnf_pipeline.plot.water_plots import plot_environment
+        sensors = self.get_selected_sensors()
+
+        def work():
+            return plot_environment(self.readings, sensors, last_days=ENV_RANGES[self.range_var.get()],
+                                    resample=ENV_AVERAGING[self.avg_var.get()], show_range=self.band_var.get(),
+                                    light_log=self.log_light_var.get())
 
         self.app.run_plot(work, self.panel)
 
@@ -1697,23 +1693,20 @@ class BehaviorGUI(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.session_overview_tab = SessionOverviewTab(self.notebook, self)
         self.block_detail_tab = BlockDetailTab(self.notebook, self)
-        self.subject_trend_tab = SubjectTrendTab(self.notebook, self)
-        self.trials_per_mouse_tab = TrialsPerMouseTab(self.notebook, self)
         self.water_restriction_tab = WaterRestrictionTab(self.notebook, self)
         self.water_status_tab = WaterStatusTab(self.notebook, self)
         self.water_plan_tab = WaterPlanTab(self.notebook, self)
+        self.environment_tab = EnvironmentTab(self.notebook, self)
         self.video_generation_tab = VideoGenerationTab(self.notebook, self)
         self.notebook.add(self.session_overview_tab, text="Session Overview")
         self.notebook.add(self.block_detail_tab, text="Block Detail")
-        self.notebook.add(self.subject_trend_tab, text="Subject Trend")
-        self.notebook.add(self.trials_per_mouse_tab, text="Trials per Mouse")
         self.notebook.add(self.water_restriction_tab, text="Water Restriction")
         self.notebook.add(self.water_status_tab, text="Water Status")
         self.notebook.add(self.water_plan_tab, text="Water Plan")
+        self.notebook.add(self.environment_tab, text="Environment")
         self.notebook.add(self.video_generation_tab, text="Generate Video")
-        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
-                       self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
-                       self.water_plan_tab, self.video_generation_tab)
+        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.water_restriction_tab,
+                       self.water_status_tab, self.water_plan_tab, self.environment_tab, self.video_generation_tab)
         # the video tab inherits its block/trial selection from Block Detail, which can change
         # without a session change (different block, different trial selection) — resync on
         # every tab switch so it's never showing a stale block/trial range
@@ -1724,6 +1717,8 @@ class BehaviorGUI(tk.Tk):
             tab = self._current_tab()
             if tab in (self.water_restriction_tab, self.water_plan_tab):
                 tab.apply_shared()
+            if tab is self.environment_tab:
+                self.environment_tab.on_shown()
             if tab is self.video_generation_tab:
                 self.video_generation_tab.sync_from_block_detail()
             # plots requested while this tab was hidden (anything replotted above already dropped its entry)
@@ -1851,7 +1846,7 @@ class BehaviorGUI(tk.Tk):
 
     def get_selected_subject_session(self):
         """Subject + the "primary" (first) selected session, for tabs that only need one -
-        Subject Trend / Trials per Mouse / Water Restriction use just the subject, and the
+        Water Restriction / Water Status use just the subject, and the
         shared sample-interval hint falls back to this when Block Detail has no block picked."""
         subject_id = self.subject_var.get() or None
         sessions = self.get_selected_sessions()
