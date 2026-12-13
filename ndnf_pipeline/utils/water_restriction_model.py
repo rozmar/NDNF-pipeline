@@ -36,6 +36,7 @@ MODEL_TERMS = ['rel_weight', 'wr_start_weight', 'intake', 'elapsed_h', 'days_on_
 OUTLIER_Z, GAIN_G, SPIKE_G = 4, 0.5, 1.0  # outlier rules, see flag_outliers
 MIN_LONG_INTERVALS = 2            # epochs need this many intervals > 36 h for their own hourly rate
 MAX_WATER_ML = 8.0                # amounts are searched in 0..MAX_WATER_ML
+FORECAST_HORIZONS_H = (24, 48)    # Water Restriction tab: forecasts this long after the latest watering (+ now)
 
 # environment (holding-room sensors, notebook section 14)
 ENV_LOCAL_TZ = 'Europe/Budapest'  # sensor readings are stored as UTC, weighings in local time
@@ -105,6 +106,54 @@ def prepare_measurements(raw):
     m['intake_measured'] = m['weight_after_watering'] - m['weight']
     m['intake'] = m['intake_measured'].fillna(m['water_given'].fillna(0) + m['water_earned'].fillna(0))
     return m.sort_values(['epoch', 'log_datetime']).reset_index(drop=True)
+
+
+def load_behavior_days(experiment):
+    """Behavior per subject and day: rewarded (hit) trials, all trials and the time spent on the task.
+
+    Time on task of a session = end of its last trial - start of its first trial; sessions of the same
+    day are summed (water is logged per day). 'start' is the start of the day's first session.
+    """
+    columns = ['subject_id', 'date', 'start', 'n_sessions', 'n_trials', 'n_rewarded', 'behavior_min']
+    sessions = (experiment.Session.aggr(experiment.SessionTrial, n_trials='count(*)', t_first='min(trial_start_time)',
+                                        t_last='max(trial_end_time)')
+                .fetch(format='frame').reset_index())
+    if not len(sessions):
+        return pd.DataFrame(columns=columns)
+    hits = (experiment.Session.aggr(experiment.BehaviorTrial & {'outcome': 'hit'}, n_rewarded='count(*)')
+            .fetch(format='frame').reset_index())
+    info = experiment.Session.proj('session_date', 'session_time').fetch(format='frame').reset_index()
+    s = (sessions.merge(info, on=['subject_id', 'session'])
+         .merge(hits, on=['subject_id', 'session'], how='left'))
+    s['n_rewarded'] = s['n_rewarded'].fillna(0).astype(int)
+    s['n_trials'] = s['n_trials'].astype(int)
+    s['behavior_min'] = (s['t_last'].astype(float) - s['t_first'].astype(float)) / 60
+    s['date'] = pd.to_datetime(s['session_date'])
+    s['start'] = s['date'] + pd.to_timedelta(s['session_time'])
+    days = (s.groupby(['subject_id', 'date'])
+            .agg(start=('start', 'min'), n_sessions=('session', 'size'), n_trials=('n_trials', 'sum'),
+                 n_rewarded=('n_rewarded', 'sum'), behavior_min=('behavior_min', 'sum'))
+            .reset_index())
+    return days[columns].sort_values(['subject_id', 'start']).reset_index(drop=True)
+
+
+def behavior_by_epoch(meas, behavior, epochs):
+    """The rows of load_behavior_days that fall within each WR epoch (start date to end date, or today),
+    with the epoch and the days on WR at the session start."""
+    if behavior is None or not len(behavior):
+        return pd.DataFrame(columns=['epoch', 'days_on_wr'] + list(getattr(behavior, 'columns', [])))
+    ep = meas.drop_duplicates('epoch').set_index('epoch')
+    parts = []
+    for epoch in epochs:
+        if epoch not in ep.index:
+            continue
+        e = ep.loc[epoch]
+        b = behavior[(behavior['subject_id'] == e['subject_id']) & (behavior['date'] >= e['wr_start_date'])]
+        if pd.notna(e['wr_end_date']):
+            b = b[b['date'] <= e['wr_end_date']]
+        parts.append(b.assign(epoch=epoch,
+                              days_on_wr=(b['start'] - e['wr_start_date']).dt.total_seconds() / 86400))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=['epoch', 'days_on_wr'] + list(behavior.columns))
 
 
 def add_interval_features(meas):
@@ -222,6 +271,53 @@ def standard_hour(index):
     return aware.tz_convert('Etc/GMT-1').hour
 
 
+PLACEMENT_COLUMNS = ['placement_date', 'location', 'building', 'room', 'rig', 'location_description']
+
+
+def load_placements(environment):
+    """EnvSensor.EnvSensorPlacement with the location category (sensor_location) and a label
+    '<building> <room>: <location description>'."""
+    p = environment.EnvSensor.EnvSensorPlacement.fetch(format='frame').reset_index()
+    if not len(p):
+        return pd.DataFrame(columns=['sensor_id', 'institute_id', 'label', 'placement_comment'] + PLACEMENT_COLUMNS)
+    p['location'] = p.apply(sensor_location, axis=1)
+    p['placement_date'] = pd.to_datetime(p['placement_date']).astype('datetime64[ns]')
+    p['label'] = (p['building'].astype(str) + ' ' + p['room'].astype(str) + ': '
+                  + p['location_description'].astype(str).str.strip())
+    return p.sort_values(['sensor_id', 'placement_date']).reset_index(drop=True)
+
+
+def load_sensor_readings(environment, channels=('Temperature', 'Humidity', 'Light'), placements=None):
+    """Hourly sensor readings in local time (column local_time), each with the sensor's placement at that time.
+
+    Readings before a sensor's first placement go to that first placement (some placement dates are typos in
+    the future); readings of sensors without any placement are dropped.
+    """
+    raw = (environment.EnvSensorRecording.Channel
+           & [{'channel_name': c} for c in channels]).fetch(format='frame').reset_index()
+    placements = load_placements(environment) if placements is None else placements
+    if not len(raw) or not len(placements):
+        return raw.assign(local_time=pd.Series(dtype='datetime64[ns]'),
+                          **{c: pd.Series(dtype=object) for c in PLACEMENT_COLUMNS + ['label']})
+    raw['local_time'] = (pd.to_datetime(raw['recording_datetime']).dt.tz_localize('UTC')
+                         .dt.tz_convert(ENV_LOCAL_TZ).dt.tz_localize(None).astype('datetime64[ns]'))
+    for col in ['value_avg', 'value_min', 'value_max']:
+        raw[col] = raw[col].astype(float)
+    keep = PLACEMENT_COLUMNS + ['label']
+    located = []
+    for sensor, g in raw.groupby('sensor_id'):
+        p = placements[placements['sensor_id'] == sensor]
+        if not len(p):
+            continue
+        g = g.sort_values('local_time')
+        at = pd.merge_asof(g[['local_time']], p[keep], left_on='local_time', right_on='placement_date',
+                           direction='backward')
+        first = at['placement_date'].isna()
+        at.loc[first, keep] = p[keep].iloc[[0] * int(first.sum())].to_numpy()
+        located.append(pd.concat([g.reset_index(drop=True), at[keep].reset_index(drop=True)], axis=1))
+    return pd.concat(located, ignore_index=True) if located else raw.iloc[:0].assign(**{c: [] for c in keep})
+
+
 def load_environment(environment, location='holding room'):
     """Hourly conditions at `location` in local time: temperature, humidity, the share of the hour with the
     lights on, and whether the light differed from the usual schedule (1 = off-schedule; the schedule is taken
@@ -231,25 +327,7 @@ def load_environment(environment, location='holding room'):
     placement go to that first placement (some placement dates are typos in the future).
     """
     columns = ['holding_temp', 'holding_rh', 'light_on', 'off_schedule']
-    raw = (environment.EnvSensorRecording.Channel
-           & [{'channel_name': c} for c in ('Temperature', 'Humidity', 'Light')]).fetch(format='frame').reset_index()
-    placements = environment.EnvSensor.EnvSensorPlacement.fetch(format='frame').reset_index()
-    if not len(raw) or not len(placements):
-        return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([]))
-    placements['location'] = placements.apply(sensor_location, axis=1)
-    placements['placement_date'] = pd.to_datetime(placements['placement_date']).astype('datetime64[ns]')
-    raw['local_time'] = (pd.to_datetime(raw['recording_datetime']).dt.tz_localize('UTC')
-                         .dt.tz_convert(ENV_LOCAL_TZ).dt.tz_localize(None).astype('datetime64[ns]'))
-    located = []
-    for sensor, g in raw.groupby('sensor_id'):
-        p = placements[placements['sensor_id'] == sensor].sort_values('placement_date')
-        if not len(p):
-            continue
-        g = g.sort_values('local_time')
-        loc = pd.merge_asof(g[['local_time']], p[['placement_date', 'location']], left_on='local_time',
-                            right_on='placement_date', direction='backward')['location']
-        located.append(g.assign(location=loc.fillna(p['location'].iloc[0]).to_numpy()))
-    raw = pd.concat(located) if located else raw.assign(location=[])
+    raw = load_sensor_readings(environment, channels=('Temperature', 'Humidity', 'Light'))
     here = raw[raw['location'] == location]
     if not len(here):
         return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([]))
@@ -653,19 +731,21 @@ class WaterPlanner:
         self.accuracy_predictions = pred
         return self.accuracy
 
-    def history_predictions(self, model, epochs):
+    def history_predictions(self, model, epochs, now=None, horizons_h=FORECAST_HORIZONS_H):
         """The model's next-weight prediction for every past interval of `epochs` it applies to (day >= ACUTE_DAYS,
-        MIN_INTERVAL_H..MAX_INTERVAL_H, weight after watering logged), plus a forecast 24 h after each epoch's
-        latest weighing (from the water logged there).
+        MIN_INTERVAL_H..MAX_INTERVAL_H, weight after watering logged), plus forecasts from each epoch's latest
+        weighing (with the water logged there): `horizons_h` hours later, and at `now` (default: the current time,
+        not the planner's) if that is within MAX_INTERVAL_H of the latest weighing.
 
         Columns: epoch, t (when the predicted weighing is / was), days_on_wr (at t), wr_start_weight, predicted,
-        actual (NaN for the forecast) and source:
+        actual (NaN for the forecasts), horizon ('24 h', '48 h', 'now'; '' for past intervals) and source:
           'forward'   - predicted by the daily refits on the earlier data only (stored with the fit),
           'new data'  - predicted by the stored fit; the interval ended after the fit's data,
           'outlier'   - flagged as a putative measurement error (never used for fitting), predicted by the stored fit,
           'in-sample' - predicted by the stored fit, which was fitted on this interval (looks better than it is),
-          'forecast'  - the coming weighing.
+          'forecast'  - the coming weighings (see horizon).
         """
+        now = pd.Timestamp.now() if now is None else now
         state, info = self.states[model], self.fit_info[model]
         iv = self.intervals[self.intervals['epoch'].isin(epochs)]
         out = pd.DataFrame({'epoch': iv['epoch'], 'log_datetime': iv['log_datetime'], 't': iv['t_next'],
@@ -682,7 +762,7 @@ class WaterPlanner:
             out.loc[has, 'predicted'] = out.loc[has, 'forward']
             out.loc[has, 'source'] = 'forward'
             out = out.drop(columns='forward')
-        rows = [out.drop(columns='log_datetime')]
+        rows = [out.drop(columns='log_datetime').assign(horizon='')]
         for epoch in epochs:
             g = self.feat[self.feat['epoch'] == epoch]
             if not len(g):
@@ -690,13 +770,19 @@ class WaterPlanner:
             last = g.iloc[-1]
             if pd.isna(last['water_given']) and pd.isna(last['weight_after_watering']):
                 continue                      # no water logged yet at the latest weighing
-            try:
-                predicted = self.predict_next(model, epoch, float(last['weight']), float(last['intake']), 24.0)
-            except Exception:
-                continue
-            rows.append(pd.DataFrame([{'epoch': epoch, 't': last['log_datetime'] + pd.Timedelta(hours=24),
-                                       'days_on_wr': last['days_on_wr'] + 1, 'wr_start_weight': last['wr_start_weight'],
-                                       'actual': np.nan, 'predicted': predicted, 'source': 'forecast'}]))
+            since_h = (now - last['log_datetime']).total_seconds() / 3600
+            targets = [(f'{h:g} h', float(h)) for h in horizons_h]
+            if 0 < since_h <= MAX_INTERVAL_H:
+                targets.append(('now', since_h))
+            for horizon, hours in targets:
+                try:
+                    predicted = self.predict_next(model, epoch, float(last['weight']), float(last['intake']), hours)
+                except Exception:
+                    continue
+                rows.append(pd.DataFrame([{'epoch': epoch, 't': last['log_datetime'] + pd.Timedelta(hours=hours),
+                                           'days_on_wr': last['days_on_wr'] + hours / 24,
+                                           'wr_start_weight': last['wr_start_weight'], 'actual': np.nan,
+                                           'predicted': predicted, 'source': 'forecast', 'horizon': horizon}]))
         return pd.concat(rows, ignore_index=True)
 
     def predict_next(self, model, epoch, weight, water, hours=24.0, **row_kwargs):

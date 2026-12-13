@@ -134,13 +134,19 @@ def _draw_predictions(ax_rel, ax_g, pred, g, x_axis, color, baseline, x_min=None
         ax.scatter(past[xcol], past['predicted'] * scale, marker='D', s=22, facecolor='white', edgecolor=color,
                    lw=1.1, zorder=4)
         if len(nxt) and len(g):
+            # dashed path from the latest weighing (after watering, if logged) through the forecasts in time order;
+            # 'now' is a filled diamond, the fixed horizons (24 h, 48 h) open ones
             last = g.iloc[-1]
+            nxt = nxt.sort_values('t')
             x0 = last['log_datetime'] if x_axis == 'date' else last['days_on_wr']
-            y0 = last['weight'] * scale
-            for _, r in nxt.iterrows():
-                ax.plot([x0, r[xcol]], [y0, r['predicted'] * scale], ls='--', lw=1.1, color=color, alpha=0.8, zorder=2)
-                ax.scatter([r[xcol]], [r['predicted'] * scale], marker='D', s=34, facecolor='white', edgecolor=color,
-                           lw=1.6, zorder=4)
+            y0 = (last['weight_after_watering'] if pd.notna(last['weight_after_watering']) else last['weight']) * scale
+            ax.plot([x0] + list(nxt[xcol]), [y0] + list(nxt['predicted'] * scale), ls='--', lw=1.1, color=color,
+                    alpha=0.8, zorder=2)
+            is_now = (nxt['horizon'] == 'now') if 'horizon' in nxt else pd.Series(False, index=nxt.index)
+            ax.scatter(nxt.loc[~is_now, xcol], nxt.loc[~is_now, 'predicted'] * scale, marker='D', s=34,
+                       facecolor='white', edgecolor=color, lw=1.6, zorder=4)
+            ax.scatter(nxt.loc[is_now, xcol], nxt.loc[is_now, 'predicted'] * scale, marker='D', s=46,
+                       facecolor=color, edgecolor='k', lw=0.8, zorder=5)
 
 
 def _draw_behavior(ax, meas, behavior, epochs, colors, highlight, x_axis, last_days):
@@ -225,6 +231,12 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
         ax_water.scatter(x[earned], g.loc[earned, 'water_earned'], s=28, facecolor='white', edgecolor=c, lw=1.2,
                          zorder=4)
 
+    if predictions is not None and x_axis == 'date':
+        for ax in axes:
+            ax.axvline(pd.Timestamp.now(), color='0.5', ls=':', lw=1, zorder=1)
+        ax_rel.annotate('now', xy=(pd.Timestamp.now(), 1.0), xycoords=('data', 'axes fraction'), xytext=(2, -2),
+                        textcoords='offset points', va='top', fontsize=8, color='0.4')
+
     if behavior is not None:
         _draw_behavior(axes[3], meas, behavior, epochs, colors, highlight, x_axis, last_days)
 
@@ -252,7 +264,8 @@ def plot_wr_overview(meas, epochs, x_axis='date', last_days=None, reference_pct=
         if last_days is not None:
             p = p[p['t'] >= pd.Timestamp.now() - pd.Timedelta(days=last_days)]
         err = (p['predicted'] - p['actual']).abs()
-        title += (f"\n◇ predicted by {model_label or 'the model'}  ·  dashed: next weighing in 24 h, with the water logged"
+        title += (f"\n◇ predicted by {model_label or 'the model'}  ·  dashed: forecast with the water logged at the latest "
+                  "weighing, ◆ now, ◇ 24 h and 48 h after it"
                   + (f"\nmean prediction error {err.mean():.2f} g over the {len(err)} weighings shown" + _source_note(p)
                      if len(err) else ''))
     ax_rel.set_title(title, fontsize=10, loc='left')
