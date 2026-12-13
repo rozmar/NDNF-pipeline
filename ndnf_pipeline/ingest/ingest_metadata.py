@@ -715,7 +715,7 @@ def ingest_water_restriction(dj):
         weight = float(row['Weight (g)'])
         water_given = _to_float_or_none(row['Water given (ml)']) or 0.0
         water_earned = _to_float_or_none(row.get('Water earned during the task (ml)'))
-        weight_after_watering = _to_float_or_none(row['Weight after watering (g)'])
+        weight_after_watering = _to_float_or_none(row['Final Weight (g)'])
         if weight_after_watering is None and (water_given or water_earned):
             # not weighed after watering: assume all water given + earned in the task was drunk
             weight_after_watering = round(weight + water_given + (water_earned or 0.0), 2)
