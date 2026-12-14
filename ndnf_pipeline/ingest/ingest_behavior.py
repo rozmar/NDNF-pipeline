@@ -255,6 +255,50 @@ def _extract_block_trial_params(trial_statistics, data_version, tasklogic_dict, 
         'action_channel': action_channel,
     }
 
+def _session_default_feedback_type(dj, subject_id, session_dict, session_info_dict, data_version):
+    """Session-wide feedback type, before the per-block correction of _block_feedback_type.
+    Mice (and every v1 session) always ran 1D feedback. Human sessions mixed 0D/1D/2D, which is
+    only recorded in the session notes ('1d'/'2d'/'no feedback', plus 'position' for the older
+    sessions that did not save the Instantaneous setting); a human with no such note must be
+    listed in the Task_protocol_metadata sheet, and is then 1D."""
+    if data_version == 'v1' or 'human' not in subject_id:
+        return '1D_speed'
+    notes = session_info_dict['notes'].lower()
+    modality = 'position' if 'position' in notes else 'speed'
+    if '1d' in notes:
+        return '1D_' + modality
+    if '2d' in notes:
+        return '2D_' + modality
+    if 'no feedback' in notes:
+        return '0D_speed'
+    df_task_protocol_metadata = pd.read_csv(os.path.join(dj.config['path.metadata'], 'NDNF behavior notes_Task_protocol_metadata.csv'))
+    if subject_id in df_task_protocol_metadata['subject'].values:
+        return '1D_speed'
+    raise ValueError(
+        "Could not determine feedback_type for subject_id={!r}, session={!r}. "
+        "Notes={!r} did not contain '1d'/'2d'/'no feedback', and subject is not in "
+        "'NDNF behavior notes_Task_protocol_metadata.csv'. "
+        "Add this subject to one of those sources.".format(
+            subject_id, session_dict.get('session'), session_info_dict['notes']))
+
+
+def _block_feedback_type(default_feedback_type, trial_statistics):
+    """Feedback type actually used by one block: the task GUI's "Instantaneous" checkbox is
+    saved in the task logic as response_period.action.action_type - 'instantaneous'
+    (position feedback) or 'integrated' (speed feedback). The dimensionality (1D/2D/0D) still
+    comes from default_feedback_type; sessions without action_type keep the default."""
+    try:
+        action_type = trial_statistics['response_period']['action'].get('action_type')
+    except (KeyError, TypeError, AttributeError):
+        return default_feedback_type
+    dimensions = default_feedback_type.split('_')[0]
+    if action_type == 'instantaneous':
+        return dimensions + '_position'
+    if action_type == 'integrated':
+        return dimensions + '_speed'
+    return default_feedback_type
+
+
 def _finalize_block(block_dict_list, sessiontrial_dict_list, subject_id, session_dict, block_num, task_setting_id, feedback_type, first_trial_idx):
     if len(sessiontrial_dict_list) > first_trial_idx:
         block_dict_list.append({
@@ -646,37 +690,9 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 threshold_crossing_timestamps = np.array(threshold_crossing_timestamps)
 
 
-                if data_version == 'v1':##############TODO FIX THIS!!!
-                    feedback_type = '1D_speed'
-                else:
-                    if 'human' not in  subject_id:# in ['M001','M002','M003','M004','M005','M006','mouse_bbenjamin','mouse_judith','mouse_rozmar','M013','M014','M015','M016','M017','M018','M019','M020','M021','M022','M023','M024','M025','M026','M027','M028','M029','M030','M031','M032','M033','M034','M035']:
-                        feedback_type = '1D_speed'
-                    else:
-                        if '1d' in session_info_dict['notes'].lower():
-                            if 'position' in session_info_dict['notes'].lower():
-                                feedback_type = '1D_position'
-                            else:
-                                feedback_type = '1D_speed'
-                        elif '2d' in session_info_dict['notes'].lower():
-                            if 'position' in session_info_dict['notes'].lower():
-                                feedback_type = '2D_position'
-                            else:
-                                feedback_type = '2D_speed'
-                        elif 'no feedback' in session_info_dict['notes'].lower():
-                            feedback_type = '0D_speed'
-                            
-                        else:
-                            df_task_protocol_metadata = pd.read_csv(os.path.join(dj.config['path.metadata'],'NDNF behavior notes_Task_protocol_metadata.csv'))
-                            if subject_id in df_task_protocol_metadata['subject'].values:
-                                feedback_type = '1D_speed'
-                            else:
-                                raise ValueError(
-                                    "Could not determine feedback_type for subject_id={!r}, session={!r}. "
-                                    "Notes={!r} did not contain '1d'/'2d'/'no feedback', subject is not in the "
-                                    "hardcoded 1D_speed list, and subject is not in "
-                                    "'NDNF behavior notes_Task_protocol_metadata.csv'. "
-                                    "Add this subject to one of those sources.".format(
-                                        subject_id, session_dict.get('session'), session_info_dict['notes']))
+                # session-wide default; each block then takes speed vs. position from its own
+                # recorded "Instantaneous" setting (see _block_feedback_type)
+                feedback_type = _session_default_feedback_type(dj, subject_id, session_dict, session_info_dict, data_version)
 
                 go_cue_timestamps = [t['timestamp'] for t in data_dict['ResponsePeriod']]
                 go_cue_timestamps = np.array(go_cue_timestamps)
@@ -701,6 +717,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 current_block_local_idx = None
                 current_block_task_setting_id = None
                 current_block_has_cue = None
+                current_block_feedback_type = feedback_type
 
                 trial_i = 0
                 for trial_i, t_ in enumerate(data_dict['Trial']): # go through trials#hit
@@ -710,12 +727,13 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                         # a new block started: close out the previous one (if any), then set this one up
                         if current_block_local_idx is not None:
                             _finalize_block(block_dict_list, sessiontrial_dict_list, subject_id, session_dict,
-                                             current_block, current_block_task_setting_id, feedback_type, block_first_trial_idx)
+                                             current_block, current_block_task_setting_id, current_block_feedback_type, block_first_trial_idx)
                             current_block = len(block_dict_list)
                             block_first_trial_idx = len(sessiontrial_dict_list)
                         current_block_local_idx = local_block_idx
 
                         block_trial_statistics = active_block_events[local_block_idx]['data']['trial_statistics']
+                        current_block_feedback_type = _block_feedback_type(feedback_type, block_trial_statistics)
                         block_params = _extract_block_trial_params(block_trial_statistics, data_version, tasklogic_dict, session_dict)
                         current_block_has_cue = block_params['has_cue']
                         valve_open_time = block_params['valve_open_time']
@@ -958,7 +976,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                     
                 trials_so_far += len(data_dict['Trial']) # for multiple files in a given session (also correct for 0- or 1-trial files)
                 _finalize_block(block_dict_list, sessiontrial_dict_list, subject_id, session_dict,
-                                 current_block, current_block_task_setting_id, feedback_type, block_first_trial_idx)
+                                 current_block, current_block_task_setting_id, current_block_feedback_type, block_first_trial_idx)
                 if sessiontrial_dict_list:
                     previous_file_last_end_time = sessiontrial_dict_list[-1]['trial_end_time']
             #% finally, do the insertion
@@ -1106,4 +1124,68 @@ def _apply_reward_duration_changes(dj, results, dry_run):
                     experiment.TrialEvent.update1({**{k: stored[(trial, trial_event_id)][k] for k in
                                                       ['subject_id', 'session', 'trial', 'trial_event_type', 'trial_event_id']},
                                                    'trial_event_duration': duration})
+    return n_updated, n_sessions
+
+
+def update_block_feedback_types(dj, only=None, dry_run=True):
+    # re-derives each ingested block's feedback_type from the raw data (same code path as the
+    # ingest, run as a dry run - so the per-block "Instantaneous" setting, see
+    # _block_feedback_type) and updates Block.feedback_type in place where it differs. No
+    # downstream table stores feedback_type; SessionStructure rows of changed sessions are
+    # recomputed. Sessions whose recomputed blocks do not line up with the stored ones (block
+    # numbers or start times) are skipped. Works one subject at a time (a raw-data read error
+    # skips that subject; it is listed at the end).
+    # only: optional set of (subject_id, session_date)
+    sessions_with_blocks = (experiment.Session & experiment.Block).fetch('subject_id', 'session_date')
+    by_subject = {}
+    for subject_id, session_date in zip(*sessions_with_blocks):
+        if only is None or (subject_id, session_date) in only:
+            by_subject.setdefault(subject_id, set()).add((subject_id, session_date))
+    n_updated = n_sessions = 0
+    failed = []
+    for subject_id in sorted(by_subject):
+        try:
+            results = ingest_behavior_sessions(dj, dry_run=True, only=by_subject[subject_id])
+        except Exception as err:
+            print('{}: could not re-read the raw data ({}: {}), skipping'.format(subject_id, type(err).__name__, err))
+            failed.append(subject_id)
+            continue
+        n_up, n_ses = _apply_feedback_type_changes(dj, results, dry_run)
+        n_updated += n_up
+        n_sessions += n_ses
+    print('{} blocks in {} sessions {}'.format(n_updated, n_sessions, 'to update (dry run)' if dry_run else 'updated'))
+    if failed:
+        print('failed subjects (run again with only=...): {}'.format(failed))
+    return failed
+
+def _apply_feedback_type_changes(dj, results, dry_run):
+    n_updated = n_sessions = 0
+    for (subject_id, session), result in results.items():
+        session_key = {'subject_id': subject_id, 'session': session}
+        stored = {b['block']: b for b in (experiment.Block & session_key).fetch(as_dict=True)}
+        recomputed = {b['block']: b for b in result.get('blocks', [])}
+        if not stored:
+            continue
+        if set(stored) != set(recomputed) or any(
+                round(float(stored[b]['block_start_time']), 3) != round(float(recomputed[b]['block_start_time']), 3)
+                for b in stored):
+            print('{} session {}: stored and recomputed blocks do not match, skipping'.format(subject_id, session))
+            continue
+        changes = [(b, recomputed[b]['feedback_type']) for b in sorted(stored)
+                   if stored[b]['feedback_type'] != recomputed[b]['feedback_type']]
+        if not changes:
+            continue
+        n_sessions += 1
+        n_updated += len(changes)
+        print('{} session {}: {}{}'.format(
+            subject_id, session,
+            ', '.join('b{} {} -> {}'.format(b, stored[b]['feedback_type'], ft) for b, ft in changes),
+            ' (dry run)' if dry_run else ''))
+        if not dry_run:
+            with dj.conn().transaction:
+                for b, ft in changes:
+                    experiment.Block.update1({**session_key, 'block': b, 'feedback_type': ft})
+            if experiment.SessionStructure & session_key:
+                (experiment.SessionStructure & session_key).delete_quick()
+                experiment.SessionStructure.populate(session_key)
     return n_updated, n_sessions
