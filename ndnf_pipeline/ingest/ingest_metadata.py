@@ -257,7 +257,7 @@ def ingest_surgeries(dj):
                 #'cage_number': item['cage#'],
                 'date_of_birth': item['DOB'] if not pd.isna(item['DOB']) else None,
                 'sex': item['sex'],
-                'user_name': item['experimenter'] if not pd.isna(item['experimenter']) else None,
+                'user_name': item['Surgeon (1)'] if not pd.isna(item['Surgeon (1)']) else None,
                 }
         missing_fields = [key for key, val in subjectdata.items() if key not in ('user_name', 'date_of_birth') and pd.isna(val)]
         if missing_fields:
@@ -303,7 +303,7 @@ def ingest_surgeries(dj):
             surgerydata = {
                 'surgery_id': surgeryidx,
                 'subject_id':item['Mouse ID'],
-                'user_name': item['experimenter'],
+                'user_name': item['Surgeon (1)'],
                 'date':start_time.date(),
                 'start_time': start_time,
                 'end_time': end_time,
