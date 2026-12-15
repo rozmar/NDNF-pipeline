@@ -6,11 +6,11 @@ then lets you pick a subject and session and view plots for it across tabs.
 
 Run with:  python GUIs/behavior_gui.py
 """
+import gc
 import queue
 import sys
 import threading
 import traceback
-from contextlib import contextmanager
 from pathlib import Path
 
 import tkinter as tk
@@ -29,6 +29,7 @@ sys.path.insert(0, str(GUIS_DIR))
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
+import offline_data
 
 SELECT_SETTLE_MS = 500   # a multi-select list refreshes once no click came for this long
 
@@ -116,6 +117,23 @@ class EpochSelector(ttk.Frame):
 
     def get_selected_epochs(self):
         return tuple(epoch for epoch in self.EPOCHS if self.vars[epoch].get())
+
+
+class PlotStyleControl(ttk.Frame):
+    """Line-vs-bar toggle for per-session trend plots."""
+
+    def __init__(self, master, on_change, default_style='line'):
+        super().__init__(master)
+        self.on_change = on_change
+        ttk.Label(self, text="Style:").pack(side="left")
+        self.style_var = tk.StringVar(value=default_style)
+        for style, text in (('line', 'Line'), ('bar', 'Bar')):
+            ttk.Radiobutton(self, text=text, value=style, variable=self.style_var,
+                            command=self.on_change).pack(side="left", padx=(4, 0))
+
+    @property
+    def style(self):
+        return self.style_var.get()
 
 
 class TraceFilterControls(ttk.Frame):
@@ -276,6 +294,10 @@ class PlotPanel(ttk.Frame):
         if self._placeholder is not None:
             self._placeholder.destroy()
             self._placeholder = None
+        # the old canvas/toolbar (Tk images and variables, in reference cycles) must be freed here,
+        # on the main thread: left to the cyclic garbage collector, they can be freed on the
+        # background worker instead, which Tk refuses ("main thread is not in main loop")
+        gc.collect()
 
 
 class SessionOverviewTab(ttk.Frame):
@@ -300,6 +322,8 @@ class SessionOverviewTab(ttk.Frame):
         self.refresh()
 
     def refresh(self, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_var.get():
             return
         subject_id = self.app.subject_var.get() or None
@@ -308,32 +332,41 @@ class SessionOverviewTab(ttk.Frame):
             self.panel.clear()
             return
         from ndnf_pipeline.plot.behavior_plots import plot_session_blocks_overview
+        # widget values are read here, on the main thread - work() runs on the background worker
+        kwargs = dict(force_uniform_range=self.range_control.enabled,
+                      uniform_force_range=self.range_control.get_range(),
+                      perf_log_yscale=self.perf_controls.log_scale,
+                      perf_smoothing_window=self.perf_controls.get_smoothing_window(),
+                      epochs=self.app.epoch_selector.get_selected_epochs(),
+                      **self.app.filter_controls.get_filter_kwargs())
 
         def work():
-            return plot_session_blocks_overview(
-                subject_id, sessions,
-                force_uniform_range=self.range_control.enabled,
-                uniform_force_range=self.range_control.get_range(),
-                perf_log_yscale=self.perf_controls.log_scale,
-                perf_smoothing_window=self.perf_controls.get_smoothing_window(),
-                epochs=self.app.epoch_selector.get_selected_epochs(),
-                **self.app.filter_controls.get_filter_kwargs())
+            return plot_session_blocks_overview(subject_id, sessions, **kwargs)
 
         self.app.run_plot(work, self.panel)
 
 
+# sentinel stored in BlockDetailTab._blocks_by_label for its "All blocks" pseudo-entry -
+# distinguishable from any real block number (an int) so callers can tell them apart
+ALL_BLOCKS = "all"
+
+
 class BlockDetailTab(ttk.Frame):
-    """4-panel detail figure for a single block of the selected session.
+    """6-panel detail figure for a single block of the selected session, or (via the "All
+    blocks" entry in the block dropdown) for every block of the session laid out on one
+    continuous trial-number/session-time axis - so a trial selection can span a block
+    boundary, e.g. the last trial of one block through the first of the next.
 
     A trial multi-select restricts which trials feed the force-distribution and
-    trajectory panels; the performance (quiescence/response) panel always shows every
-    trial in the block regardless of that selection.
+    trajectory panels; the performance (quiescence/response) panel always shows every trial
+    in the block (or session, in "All blocks" mode) regardless of that selection.
     """
 
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
-        self._blocks_by_label = {}  # block_var label -> (session, block)
+        self._blocks_by_label = {}  # block_var label -> (session, block) or (session, ALL_BLOCKS)
+        self._trial_list = []  # trial number for each row of trial_listbox, in display order
         controls = ttk.Frame(self)
         controls.pack(fill="x", padx=5, pady=5)
         ttk.Label(controls, text="Block:").pack(side="left")
@@ -378,31 +411,41 @@ class BlockDetailTab(ttk.Frame):
         self.block_cb["values"] = []
         self.block_var.set("")
         self._blocks_by_label = {}
+        self.trial_listbox.delete(0, "end")
+        self._trial_list = []
+        self.panel.clear()
         if subject_id is None or not sessions:
-            self.trial_listbox.delete(0, "end")
-            self.panel.clear()
             self.app.update_shared_sample_interval()
             return
         multi_session = len(sessions) > 1
-        try:
+        experiment = self.app.experiment
+
+        def work():
             pairs = []
             for session in sessions:
-                blocks = sorted((self.app.experiment.Block()
-                                  & {"subject_id": subject_id, "session": session}).fetch("block").tolist())
+                blocks = offline_data.session_blocks(experiment, subject_id, session)
                 pairs.extend((session, block) for block in blocks)
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        labels = [f"s{session} b{block}" if multi_session else str(block) for session, block in pairs]
-        self._blocks_by_label = dict(zip(labels, pairs))
-        self.block_cb["values"] = labels
-        if labels:
-            self.block_var.set(labels[0])
-            self.on_block_selected()
-        else:
-            self.trial_listbox.delete(0, "end")
-            self.panel.clear()
-            self.app.update_shared_sample_interval()
+            return pairs
+
+        def on_success(pairs):
+            labels = [f"s{session} b{block}" if multi_session else str(block) for session, block in pairs]
+            self._blocks_by_label = dict(zip(labels, pairs))
+            # "All blocks" lays every block of the session out on one continuous trial axis (see
+            # plot_session_force_figure) - only offered for a single selected session, since
+            # spanning several would make its target-LUT columns and trial list ambiguous about
+            # which session's blocks they belong to
+            if not multi_session and labels:
+                all_label = "All blocks"
+                self._blocks_by_label[all_label] = (sessions[0], ALL_BLOCKS)
+                labels = labels + [all_label]
+            self.block_cb["values"] = labels
+            if labels:
+                self.block_var.set(labels[0])
+                self.on_block_selected()
+            else:
+                self.app.update_shared_sample_interval()
+
+        self.app.run_bg(work, on_success, group="block_detail_blocks")
 
     def on_block_selected(self):
         self.reload_trials()
@@ -410,23 +453,33 @@ class BlockDetailTab(ttk.Frame):
         self.refresh()
 
     def get_selected_session_block(self):
-        """(session, block) for whatever's currently picked in block_var, or (None, None)."""
+        """(session, block) for whatever's currently picked in block_var, or (None, None).
+        block is ALL_BLOCKS when the "All blocks" entry is picked."""
         return self._blocks_by_label.get(self.block_var.get(), (None, None))
 
     def reload_trials(self):
         subject_id = self.app.subject_var.get() or None
         session, block = self.get_selected_session_block()
         self.trial_listbox.delete(0, "end")
+        self._trial_list = []
         if subject_id is None or session is None:
             return
-        key = {"subject_id": subject_id, "session": session, "block": block}
-        try:
-            trials = sorted((self.app.experiment.BehaviorTrial() & key).fetch("trial").tolist())
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        for t in trials:
-            self.trial_listbox.insert("end", t)
+        experiment = self.app.experiment
+
+        def work():
+            if block == ALL_BLOCKS:
+                # every trial of the session, each row tagged with its own block so a boundary-
+                # spanning selection stays legible
+                return offline_data.session_trials_with_blocks(experiment, subject_id, session)
+            trials = offline_data.block_trials(experiment, subject_id, session, block)
+            return [(int(t), None) for t in trials]
+
+        def on_success(rows):
+            for t, b in rows:
+                self._trial_list.append(t)
+                self.trial_listbox.insert("end", f"{t} (b{b})" if b is not None else t)
+
+        self.app.run_bg(work, on_success, group="block_detail_trials")
 
     def select_all_trials(self):
         self.trial_listbox.selection_set(0, "end")
@@ -437,9 +490,11 @@ class BlockDetailTab(ttk.Frame):
         self.refresh()
 
     def get_selected_trials(self):
-        return [int(self.trial_listbox.get(i)) for i in self.trial_listbox.curselection()]
+        return [self._trial_list[i] for i in self.trial_listbox.curselection() if i < len(self._trial_list)]
 
     def refresh(self, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_var.get():
             return
         subject_id = self.app.subject_var.get() or None
@@ -447,20 +502,184 @@ class BlockDetailTab(ttk.Frame):
         if subject_id is None or session is None:
             return
         selected_trials = self.get_selected_trials()
-        from ndnf_pipeline.plot.behavior_plots import plot_block_force_figure
+        kwargs = dict(force_uniform_range=self.range_control.enabled,
+                      uniform_force_range=self.range_control.get_range(),
+                      perf_log_yscale=self.perf_controls.log_scale,
+                      perf_smoothing_window=self.perf_controls.get_smoothing_window(),
+                      trials=selected_trials or None,
+                      epochs=self.app.epoch_selector.get_selected_epochs(),
+                      **self.app.filter_controls.get_filter_kwargs())
 
-        def work():
-            return plot_block_force_figure(
-                subject_id, session, block,
-                force_uniform_range=self.range_control.enabled,
-                uniform_force_range=self.range_control.get_range(),
-                perf_log_yscale=self.perf_controls.log_scale,
-                perf_smoothing_window=self.perf_controls.get_smoothing_window(),
-                trials=selected_trials or None,
-                epochs=self.app.epoch_selector.get_selected_epochs(),
-                **self.app.filter_controls.get_filter_kwargs())
+        if block == ALL_BLOCKS:
+            from ndnf_pipeline.plot.behavior_plots import plot_session_force_figure
+
+            def work():
+                return plot_session_force_figure(subject_id, session, **kwargs)
+        else:
+            from ndnf_pipeline.plot.behavior_plots import plot_block_force_figure
+
+            def work():
+                return plot_block_force_figure(subject_id, session, block, **kwargs)
 
         self.app.run_plot(work, self.panel)
+
+
+class SubjectTrendTab(ttk.Frame):
+    """Trial count / session duration / reward count / success rate for the selected
+    subject's sessions -- a learning-curve view for judging day-to-day improvement. With
+    "Show all sessions" unticked, only the sessions selected in the session list are shown
+    (ctrl/shift-click to compare days)."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        controls = ttk.Frame(self)
+        controls.pack(fill="x", padx=5, pady=5)
+        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left")
+        self.auto_refresh_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
+        self.all_sessions_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Show all sessions", variable=self.all_sessions_var,
+                        command=self.refresh).pack(side="left", padx=(10, 0))
+        self.style_control = PlotStyleControl(controls, on_change=self.refresh)
+        self.style_control.pack(side="left", padx=(10, 0))
+        self.panel = PlotPanel(self)
+        self.panel.pack(fill="both", expand=True)
+
+    def on_subject_changed(self):
+        self.refresh()
+
+    def on_session_changed(self):
+        if not self.all_sessions_var.get():
+            self.refresh()
+
+    def refresh(self, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
+        if not force and not self.auto_refresh_var.get():
+            return
+        subject_id, _ = self.app.get_selected_subject_session()
+        if subject_id is None or self.app.experiment is None:
+            self.panel.clear()
+            return
+        sessions = None if self.all_sessions_var.get() else (self.app.get_selected_sessions() or None)
+        plot_style = self.style_control.style
+        experiment = self.app.experiment
+        from ndnf_pipeline.plot.behavior_plots import plot_subject_behavior_trend
+
+        def work():
+            return plot_subject_behavior_trend(experiment, subject_id, sessions=sessions, plot_style=plot_style)
+
+        self.app.run_plot(work, self.panel)
+
+
+class TrialsPerMouseTab(ttk.Frame):
+    """Trials-per-mouse bar chart plus overlaid per-session trends, for a selectable set of mice."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self._mice_loaded = False
+
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y", padx=(5, 0), pady=5)
+        ttk.Label(left, text="Mice to show:").pack(anchor="w")
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="y", expand=True)
+        self.mouse_listbox = tk.Listbox(list_frame, selectmode="extended", exportselection=False,
+                                        width=16, height=22)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.mouse_listbox.yview)
+        self.mouse_listbox.configure(yscrollcommand=scrollbar.set)
+        self.mouse_listbox.pack(side="left", fill="y")
+        scrollbar.pack(side="left", fill="y")
+        self.mouse_listbox.bind("<<ListboxSelect>>", lambda e: self.app.debounce(self.mouse_listbox, self.refresh))
+
+        button_row = ttk.Frame(left)
+        button_row.pack(fill="x", pady=(5, 0))
+        ttk.Button(button_row, text="All", command=self.select_all).pack(side="left")
+        ttk.Button(button_row, text="None", command=self.select_none).pack(side="left", padx=(4, 0))
+        ttk.Button(left, text="Reload mouse list", command=lambda: self.reload_mice(force=True)).pack(fill="x", pady=(5, 0))
+        refresh_row = ttk.Frame(left)
+        refresh_row.pack(fill="x", pady=(5, 0))
+        ttk.Button(refresh_row, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left")
+        self.auto_refresh_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(refresh_row, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True)
+        bar_frame = ttk.LabelFrame(right, text="Total trials (selected mice, or all mice if none selected)")
+        bar_frame.pack(fill="both", expand=True, padx=5, pady=(5, 2))
+        self.bar_panel = PlotPanel(bar_frame)
+        self.bar_panel.pack(fill="both", expand=True)
+        trend_frame = ttk.LabelFrame(right, text="Session trends (selected mice, color-coded)")
+        trend_frame.pack(fill="both", expand=True, padx=5, pady=(2, 5))
+        trend_controls = ttk.Frame(trend_frame)
+        trend_controls.pack(fill="x", padx=5, pady=(2, 0))
+        self.style_control = PlotStyleControl(trend_controls, on_change=self.refresh)
+        self.style_control.pack(side="left")
+        self.trend_panel = PlotPanel(trend_frame)
+        self.trend_panel.pack(fill="both", expand=True)
+
+    def on_subject_changed(self):
+        # the mouse list only needs populating once a connection is established
+        if not self._mice_loaded:
+            self.reload_mice()
+
+    def reload_mice(self, force=False):
+        if self.app.lab is None or self.app.experiment is None:
+            return
+        if force:
+            dj_connection.query_cache.clear()  # Reload button: always go back to the database
+        lab, experiment = self.app.lab, self.app.experiment
+
+        def work():
+            mouse_ids = sorted(lab.Subject.fetch("subject_id").tolist())
+            trial_nums = [len(experiment.SessionTrial() & {"subject_id": m}) for m in mouse_ids]
+            return [m for m, n in zip(mouse_ids, trial_nums) if n > 0]
+
+        def on_success(mice_with_trials):
+            previously_selected = set(self.get_selected_mice())
+            self.mouse_listbox.delete(0, "end")
+            for i, m in enumerate(mice_with_trials):
+                self.mouse_listbox.insert("end", m)
+                if m in previously_selected:
+                    self.mouse_listbox.selection_set(i)
+            self._mice_loaded = True
+            self.refresh()
+
+        self.app.run_bg(work, on_success, group="reload_mice")
+
+    def select_all(self):
+        self.mouse_listbox.selection_set(0, "end")
+        self.refresh()
+
+    def select_none(self):
+        self.mouse_listbox.selection_clear(0, "end")
+        self.refresh()
+
+    def get_selected_mice(self):
+        return [self.mouse_listbox.get(i) for i in self.mouse_listbox.curselection()]
+
+    def refresh(self, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
+        if not force and not self.auto_refresh_var.get():
+            return
+        if self.app.lab is None or self.app.experiment is None:
+            return
+        selected = self.get_selected_mice()
+        plot_style = self.style_control.style
+        lab, experiment = self.app.lab, self.app.experiment
+        from ndnf_pipeline.plot.behavior_plots import plot_trials_per_mouse, plot_subject_behavior_trends
+
+        def work_bar():
+            return plot_trials_per_mouse(lab, experiment, subject_ids=selected or None)
+
+        def work_trend():
+            return plot_subject_behavior_trends(experiment, selected, plot_style=plot_style)
+
+        self.app.run_plot(work_bar, self.bar_panel)
+        self.app.run_plot(work_trend, self.trend_panel)
 
 
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
@@ -545,7 +764,7 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.reload)).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.reload).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True)
@@ -574,28 +793,15 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         model_row.pack(fill="x", padx=5, pady=(0, 5))
         self.show_model_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(model_row, text="Show model predictions:", variable=self.show_model_var,
-                        command=lambda: self.app.run_busy(self.refresh)).pack(side="left")
+                        command=self.refresh).pack(side="left")
         self.model_var = tk.StringVar(value=MODELS["interval"][0])
         model = ttk.Combobox(model_row, textvariable=self.model_var, values=[v[0] for v in MODELS.values()],
                              width=58, state="readonly")
         model.pack(side="left", padx=(4, 0))
-        model.bind("<<ComboboxSelected>>", lambda e: self.app.run_busy(self._on_model_selected))
+        model.bind("<<ComboboxSelected>>", lambda e: self._on_model_selected())
         ttk.Label(model_row, text="(same model as on Water Plan)", foreground="gray").pack(side="left", padx=(6, 0))
         self.panel = PlotPanel(right)
         self.panel.pack(fill="both", expand=True)
-
-    def _predictions(self, model, epochs):
-        """The model's past and next-weighing predictions, from the Water Plan tab's planner (loaded if needed)."""
-        plan_tab = self.app.water_plan_tab
-        if plan_tab.planner is None:
-            plan_tab.refit()
-        if plan_tab.planner is None:
-            return None
-        try:
-            return plan_tab.planner.history_predictions(model, epochs)
-        except Exception as exc:
-            self.app.report_error(exc)
-            return None
 
     def on_subject_changed(self):
         if self.meas is None:
@@ -607,17 +813,25 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         if self.app.lab is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import load_measurements, load_behavior_days
-        try:
-            self.meas = load_measurements(self.app.lab)
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        try:
-            self.behavior = load_behavior_days(self.app.experiment) if self.app.experiment is not None else None
-        except Exception as exc:   # the weight/water plots still work without the behavior panel
-            self.behavior = None
-            self.app.report_error(exc)
-        self.reload_mice()
+        lab, experiment = self.app.lab, self.app.experiment
+
+        def work():
+            # weighings and water must never come from the query cache (see QueryCache.bypass)
+            with dj_connection.query_cache.bypass():
+                meas = load_measurements(lab)
+            try:
+                behavior, behavior_exc = (load_behavior_days(experiment) if experiment is not None else None), None
+            except Exception as exc:   # the weight/water plots still work without the behavior panel
+                behavior, behavior_exc = None, exc
+            return meas, behavior, behavior_exc
+
+        def on_success(result):
+            self.meas, self.behavior, behavior_exc = result
+            if behavior_exc is not None:
+                self.app.report_error(behavior_exc)
+            self.reload_mice()
+
+        self.app.run_bg(work, on_success, group="wr_reload")
 
     def reload_mice(self):
         if self.meas is None:
@@ -657,16 +871,32 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         subject_id, _ = self.app.get_selected_subject_session()
         epochs = self.get_selected_mice()
         model = self._model_by_label[self.model_var.get()]
-        predictions = self._predictions(model, epochs) if self.show_model_var.get() and epochs else None
+        want_predictions = self.show_model_var.get() and bool(epochs)
+        planner = self.app.water_plan_tab.planner
+        if want_predictions and planner is None:
+            # the model's predictions come from the Water Plan tab's planner: load it, then come back
+            self.app.water_plan_tab.refit(on_done=self.refresh)
+            return
+        meas, behavior = self.meas, self.behavior
+        kwargs = dict(x_axis=self.x_var.get(), last_days=WR_RANGES[self.range_var.get()],
+                      highlight=[e for e in epochs if e.split()[0] == subject_id],
+                      show_after_watering=self.after_var.get(), model_label=self._models[model][0])
 
         def work():
-            return plot_wr_overview(self.meas, epochs, x_axis=self.x_var.get(), last_days=WR_RANGES[self.range_var.get()],
-                                    highlight=[e for e in epochs if e.split()[0] == subject_id],
-                                    show_after_watering=self.after_var.get(),
-                                    predictions=predictions, model_label=self._models[model][0],
-                                    behavior=self.behavior)
+            predictions, predictions_exc = None, None
+            if want_predictions:
+                try:
+                    predictions = planner.history_predictions(model, epochs)
+                except Exception as exc:   # still plot the data without the model
+                    predictions_exc = exc
+            fig = plot_wr_overview(meas, epochs, predictions=predictions, behavior=behavior, **kwargs)
+            return fig, predictions_exc
 
-        self.app.run_plot(work, self.panel)
+        def on_result(predictions_exc):
+            if predictions_exc is not None:
+                self.app.report_error(predictions_exc)
+
+        self.app.run_plot(work, self.panel, on_result=on_result)
 
 INSTITUTE_DEFAULT = "KOKI"   # Water Status / Water Plan list the mice of this institute ("All" = every mouse)
 
@@ -742,19 +972,26 @@ class WaterStatusTab(ttk.Frame):
         from ndnf_pipeline.plot.water_plots import plot_hours_since_water
         subject_id, _ = self.app.get_selected_subject_session()
         institute = None if self.institute_var.get() == "All" else self.institute_var.get()
+        lab = self.app.lab
 
         def work():
             now = pd.Timestamp.now()
-            status = water_status(load_measurements(self.app.lab), now=now, institute=institute)
+            # the deadline must come from the latest log, never from the query cache
+            with dj_connection.query_cache.bypass():
+                meas = load_measurements(lab)
+            status = water_status(meas, now=now, institute=institute)
+            highlight = [e for e in status["epoch"] if e.split()[0] == subject_id]
+            return plot_hours_since_water(status, highlight=highlight, now=now), (status, now)
+
+        def on_result(result):
+            status, now = result
             overdue = status.loc[status["status"] == "OVERDUE", "epoch"].tolist()
             self.summary_var.set(f"{len(status)} mice on water restriction (now {now:%Y-%m-%d %H:%M}). "
                                  + (f"OVERDUE - water immediately: {', '.join(overdue)}" if overdue else "No mouse is overdue."))
             self.summary_label.configure(foreground="red" if overdue else "")
             _fill_tree(self.tree, _status_table(status))
-            highlight = [e for e in status["epoch"] if e.split()[0] == subject_id]
-            return plot_hours_since_water(status, highlight=highlight, now=now)
 
-        self.app.run_plot(work, self.panel)
+        self.app.run_plot(work, self.panel, on_result=on_result)
 
 
 class WaterPlanTab(_SharedWRSelection, ttk.Frame):
@@ -793,7 +1030,7 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(all_=True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(all_=False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.refit)).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.refit).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True, padx=5, pady=5)
@@ -805,7 +1042,8 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
                              width=58, state="readonly")
         model.pack(side="left", padx=(4, 0))
         model.bind("<<ComboboxSelected>>", lambda e: self._on_model_selected())
-        ttk.Button(row1, text="Fit selected model + save", command=lambda: self.app.run_busy(self.fit_selected)).pack(side="left", padx=(8, 0))
+        self.fit_button = ttk.Button(row1, text="Fit selected model + save", command=self.fit_selected)
+        self.fit_button.pack(side="left", padx=(8, 0))
         self.fit_status_var = tk.StringVar(value="")
         self.fit_status_label = ttk.Label(right, textvariable=self.fit_status_var, wraplength=1000)
         self.fit_status_label.pack(fill="x", pady=(2, 0))
@@ -855,37 +1093,54 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
         if self.planner is None and self.app.lab is not None:
             self.refit()
 
-    def refit(self):
+    def refit(self, on_done=None):
+        """(Re)load the planner - weighings, environment and the stored model fits - in the
+        background; on_done() runs once it is loaded."""
         if self.app.lab is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import WaterPlanner
         self.app.status_var.set("Loading water restriction data and the stored model fits...")
-        self.app.update_idletasks()
-        try:
-            self.planner = WaterPlanner(self.app.lab)
-        except Exception as exc:
+        lab = self.app.lab
+
+        def work():
+            with dj_connection.query_cache.bypass():   # weighings must be current
+                return WaterPlanner(lab)
+
+        def on_success(planner):
+            self.planner = planner
+            self.app.status_var.set("Ready.")
+            self._update_accuracy()
+            self.reload_mice()
+            if on_done is not None:
+                on_done()
+
+        def on_error(exc):
             self.app.report_error(exc)
-            return
-        self.app.status_var.set("Ready.")
-        self._update_accuracy()
-        self.reload_mice()
+            self.app.status_var.set("Loading the water restriction data failed - see error dialog.")
+
+        self.app.run_bg(work, on_success, on_error, group="water_planner")
 
     def fit_selected(self):
         """Refit the selected model on the current data, validate it and save it to DataJoint."""
         if self.planner is None:
             return
         model = self._model_by_label[self.model_var.get()]
+        planner = self.planner
         self.app.status_var.set(f"Fitting and validating '{model}' (up to ~20 s)...")
-        self.app.update_idletasks()
-        try:
-            self.planner.fit_and_store(model)
-        except Exception as exc:
+        self.fit_button.config(state="disabled")
+
+        def on_success(_):
+            self.fit_button.config(state="normal")
+            self.app.status_var.set(f"Saved a new fit of '{model}' to DataJoint.")
+            self._update_accuracy()
+            self.refresh(force=True)
+
+        def on_error(exc):
+            self.fit_button.config(state="normal")
             self.app.report_error(exc)
             self.app.status_var.set("Fit failed - see error dialog.")
-            return
-        self.app.status_var.set(f"Saved a new fit of '{model}' to DataJoint.")
-        self._update_accuracy()
-        self.refresh(force=True)
+
+        self.app.run_bg(lambda: planner.fit_and_store(model), on_success, on_error)
 
     def _update_accuracy(self):
         if self.planner is not None:
@@ -955,16 +1210,26 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
             notes.insert(0, f"{hours:g} h is more than the {MAX_HOURS_WITHOUT_WATER} h limit without water!")
         self.notes_var.set("  ".join(notes))
         self.notes_label.configure(foreground="red" if over_limit else "")
-        try:
-            _fill_tree(self.tree, p.plan(model, epochs, target, hours, days, weights, earned, water).round(2)
-                       if epochs else None)
-        except Exception as exc:
-            self.app.report_error(exc)
 
         def work():
-            return plot_water_plan(p, model, epochs, target, hours, days, weights=weights, water_per_day=water)
+            # the table and the plot are both computed here, on the worker (so they never run
+            # alongside a refit or fit_and_store of the same planner)
+            table, table_exc = None, None
+            if epochs:
+                try:
+                    table = p.plan(model, epochs, target, hours, days, weights, earned, water).round(2)
+                except Exception as exc:   # still draw the plot
+                    table_exc = exc
+            fig = plot_water_plan(p, model, epochs, target, hours, days, weights=weights, water_per_day=water)
+            return fig, (table, table_exc)
 
-        self.app.run_plot(work, self.panel)
+        def on_result(result):
+            table, table_exc = result
+            _fill_tree(self.tree, table)
+            if table_exc is not None:
+                self.app.report_error(table_exc)
+
+        self.app.run_plot(work, self.panel, on_result=on_result)
 
 
 ENV_RANGES = {"Last 2 days": 2, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30, "Last 90 days": 90,
@@ -998,7 +1263,7 @@ class EnvironmentTab(ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=lambda: self.app.run_busy(self.reload)).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.reload).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True)
@@ -1040,22 +1305,26 @@ class EnvironmentTab(ttk.Frame):
         from ndnf_pipeline import environment
         from ndnf_pipeline.utils.water_restriction_model import load_placements, load_sensor_readings
         from ndnf_pipeline.plot.water_plots import sensor_table
-        try:
-            self.placements = load_placements(environment)
-            self.readings = load_sensor_readings(environment, placements=self.placements)
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        table = sensor_table(self.readings, self.placements)
-        _fill_tree(self.tree, table)
-        previous = set(self.get_selected_sensors())
-        self._sensor_ids = table["sensor"].tolist() if len(table) else []
-        self.sensor_listbox.delete(0, "end")
-        for i, row in enumerate(table.itertuples(index=False)):
-            self.sensor_listbox.insert("end", f"{row.sensor}  {row.room}: {row.description}")
-            if not previous or row.sensor in previous:
-                self.sensor_listbox.selection_set(i)
-        self.refresh()
+
+        def work():
+            with dj_connection.query_cache.bypass():   # live sensor readings
+                placements = load_placements(environment)
+                readings = load_sensor_readings(environment, placements=placements)
+            return placements, readings, sensor_table(readings, placements)
+
+        def on_success(result):
+            self.placements, self.readings, table = result
+            _fill_tree(self.tree, table)
+            previous = set(self.get_selected_sensors())
+            self._sensor_ids = table["sensor"].tolist() if len(table) else []
+            self.sensor_listbox.delete(0, "end")
+            for i, row in enumerate(table.itertuples(index=False)):
+                self.sensor_listbox.insert("end", f"{row.sensor}  {row.room}: {row.description}")
+                if not previous or row.sensor in previous:
+                    self.sensor_listbox.selection_set(i)
+            self.refresh()
+
+        self.app.run_bg(work, on_success, group="environment_reload")
 
     def _select(self, all_):
         if all_:
@@ -1074,21 +1343,28 @@ class EnvironmentTab(ttk.Frame):
             return
         from ndnf_pipeline.plot.water_plots import plot_environment
         sensors = self.get_selected_sensors()
+        readings = self.readings
+        kwargs = dict(last_days=ENV_RANGES[self.range_var.get()], resample=ENV_AVERAGING[self.avg_var.get()],
+                      show_range=self.band_var.get(), light_log=self.log_light_var.get())
 
         def work():
-            return plot_environment(self.readings, sensors, last_days=ENV_RANGES[self.range_var.get()],
-                                    resample=ENV_AVERAGING[self.avg_var.get()], show_range=self.band_var.get(),
-                                    light_log=self.log_light_var.get())
+            return plot_environment(readings, sensors, **kwargs)
 
         self.app.run_plot(work, self.panel)
 
 
 class VideoGenerationTab(ttk.Frame):
-    """Generate an annotated trial-range video for one block, with an interactive crop tool.
+    """Generate an annotated trial-range video for one block (or, via Block Detail's "All
+    blocks" entry, a range spanning a block boundary), with an interactive crop tool.
 
     The block and trial range are inherited from the Block Detail tab (its block dropdown and
-    its trial multi-select — "none selected" there means "every trial in the block") rather than
-    picked here, so the video always matches whatever block/trials you're already looking at.
+    its trial multi-select — "none selected" there means "every trial in the block/session")
+    rather than picked here, so the video always matches whatever block/trials you're already
+    looking at. In "All blocks" mode, the target-LUT overlay switches to match whichever block
+    the currently-playing trial belongs to.
+
+    Database reads (the trial list, the video data for crop/preview/render) run on the app's
+    background worker; only the frame rendering itself runs on its own render thread.
 
     Wraps ndnf_pipeline.plot.videography_plots (load_trial_video_data / preview_last_frame /
     render_trial_video) — see that module for what each rendering parameter controls.
@@ -1111,6 +1387,9 @@ class VideoGenerationTab(ttk.Frame):
         self._inherited_block = None
         self._inherited_trial_start = None
         self._inherited_trial_end = None
+        # separate from _inherited_block being None, which (once synced) legitimately means
+        # "All blocks" mode rather than "nothing picked yet"
+        self._inherited_ready = False
 
         selectors = ttk.Frame(self)
         selectors.pack(fill="x", padx=5, pady=(5, 0))
@@ -1243,20 +1522,18 @@ class VideoGenerationTab(ttk.Frame):
         self.camera_2_var.set("")
         if subject_id is None or session is None:
             return
-        try:
-            from ndnf_pipeline import videography
-            cameras = sorted(set((videography.VideoRecording()
-                                   & {"subject_id": subject_id, "session": session}).fetch("device").tolist()))
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        self.camera_cb["values"] = cameras
-        self.camera_2_cb["values"] = cameras
-        if cameras:
-            # keep the user's picks if this session has them, else fall back to defaults
-            self.camera_var.set(prev_1 if prev_1 in cameras else cameras[0])
-            self.camera_2_var.set(prev_2 if prev_2 in cameras
-                                  else (cameras[1] if len(cameras) > 1 else cameras[0]))
+
+        def on_success(cameras):
+            self.camera_cb["values"] = cameras
+            self.camera_2_cb["values"] = cameras
+            if cameras:
+                # keep the user's picks if this session has them, else fall back to defaults
+                self.camera_var.set(prev_1 if prev_1 in cameras else cameras[0])
+                self.camera_2_var.set(prev_2 if prev_2 in cameras
+                                      else (cameras[1] if len(cameras) > 1 else cameras[0]))
+
+        self.app.run_bg(lambda: offline_data.session_cameras(subject_id, session), on_success,
+                        group="video_cameras")
 
     def _on_camera2_toggle(self):
         enabled = self.use_camera_2.get()
@@ -1269,53 +1546,67 @@ class VideoGenerationTab(ttk.Frame):
     def sync_from_block_detail(self):
         """Re-sync block/trial range from Block Detail, then repopulate the camera dropdowns
         for whichever session that resolved to (it can change without the app's session
-        selection changing, e.g. a block from another selected session is picked)."""
-        try:
-            self._sync_from_block_detail()
-        finally:
-            self.reload_cameras()
+        selection changing, e.g. a block from another selected session is picked).
 
-    def _sync_from_block_detail(self):
-        """Re-read the Block Detail tab's block + trial selection (none selected there = every
-        trial in the block) and convert it into the block-relative trial_start/trial_end indices
-        load_trial_video_data expects. The session comes from whichever (session, block) Block
-        Detail currently has picked - not necessarily the app's "primary" selected session, once
-        more than one session is selected there."""
+        Re-reads the Block Detail tab's block + trial selection (none selected there = every
+        trial in the block/session) and converts it into the trial_start/trial_end
+        load_trial_video_data expects: block-relative indices for a single picked block, or
+        actual (session-absolute) trial numbers when Block Detail's "All blocks" entry is picked
+        - see load_trial_video_data's own docstring for why those two mean different things.
+        The session comes from whichever (session, block) Block Detail currently has picked -
+        not necessarily the app's "primary" selected session, once more than one is selected
+        there."""
         self._inherited_session = None
         self._inherited_block = None
         self._inherited_trial_start = None
         self._inherited_trial_end = None
+        self._inherited_ready = False
         subject_id = self.app.subject_var.get() or None
         session, block = self.app.block_detail_tab.get_selected_session_block()
         if subject_id is None or session is None:
             self.inherited_label_var.set("(switch to the Block Detail tab and pick a block first)")
+            self.reload_cameras()
             return
         block_label = self.app.block_detail_tab.block_var.get()
-        try:
-            all_trials = sorted((self.app.experiment.BehaviorTrial()
-                                  & {"subject_id": subject_id, "session": session, "block": block}
-                                  ).fetch("trial").tolist())
-        except Exception as exc:
-            self.app.report_error(exc)
-            return
-        if not all_trials:
-            self.inherited_label_var.set(f"Block {block_label}: no trials in this block")
-            return
+        all_blocks_mode = (block == ALL_BLOCKS)
+        # read now, not inside the background callback below -- the trial selection can change
+        # while the fetch is still in flight, and we want the selection as of this call
         selected = self.app.block_detail_tab.get_selected_trials()
-        chosen = sorted(t for t in selected if t in all_trials) if selected else all_trials
-        if not chosen:
-            self.inherited_label_var.set(f"Block {block_label}: the selected trials aren't in this block")
-            return
-        self._inherited_session = session
-        self._inherited_block = block
-        self._inherited_trial_start = all_trials.index(min(chosen))
-        self._inherited_trial_end = all_trials.index(max(chosen))
-        if selected:
-            self.inherited_label_var.set(f"Block {block_label}: trials {min(chosen)}-{max(chosen)} "
-                                          f"({len(chosen)} of {len(all_trials)} selected)")
-        else:
-            self.inherited_label_var.set(f"Block {block_label}: all {len(all_trials)} trials "
-                                          f"(trial numbers {all_trials[0]}-{all_trials[-1]})")
+        experiment = self.app.experiment
+
+        def work():
+            return offline_data.block_trials(experiment, subject_id, session, None if all_blocks_mode else block)
+
+        def on_success(all_trials):
+            self._inherited_session = session
+            self.reload_cameras()
+            if not all_trials:
+                self.inherited_label_var.set(f"Block {block_label}: no trials in this block")
+                return
+            chosen = sorted(t for t in selected if t in all_trials) if selected else all_trials
+            if not chosen:
+                self.inherited_label_var.set(f"Block {block_label}: the selected trials aren't in this block")
+                return
+            self._inherited_block = None if all_blocks_mode else block
+            if all_blocks_mode:
+                self._inherited_trial_start = min(chosen)
+                self._inherited_trial_end = max(chosen)
+            else:
+                self._inherited_trial_start = all_trials.index(min(chosen))
+                self._inherited_trial_end = all_trials.index(max(chosen))
+            self._inherited_ready = True
+            if selected:
+                self.inherited_label_var.set(f"Block {block_label}: trials {min(chosen)}-{max(chosen)} "
+                                              f"({len(chosen)} of {len(all_trials)} selected)")
+            else:
+                self.inherited_label_var.set(f"Block {block_label}: all {len(all_trials)} trials "
+                                              f"(trial numbers {all_trials[0]}-{all_trials[-1]})")
+
+        def on_error(exc):
+            self.app.report_error(exc)
+            self.reload_cameras()
+
+        self.app.run_bg(work, on_success, on_error, group="video_sync")
 
     # --- widget value parsing ---
     def _read_float(self, var, default):
@@ -1343,7 +1634,7 @@ class VideoGenerationTab(ttk.Frame):
         if subject_id is None or session is None:
             self.app.report_error(RuntimeError("Select a subject and session first."))
             return None
-        if self._inherited_block is None:
+        if not self._inherited_ready:
             self.app.report_error(RuntimeError(
                 "Pick a block (and, optionally, trials) on the Block Detail tab first, "
                 "then click 'Refresh from Block Detail'."))
@@ -1385,17 +1676,27 @@ class VideoGenerationTab(ttk.Frame):
             self.app.report_error(RuntimeError("Pick a second camera first."))
             return
         self.app.status_var.set(f"Loading frame (camera {slot})...")
-        self.app.update_idletasks()
-        try:
-            from ndnf_pipeline.plot.videography_plots import load_trial_video_data, preview_last_frame, _prepare_frame
+        clim_pct = self._render_kwargs()["clim_pct"]
+
+        def work():
+            from ndnf_pipeline.plot.videography_plots import load_trial_video_data, preview_last_frame
             data = load_trial_video_data(**params)
-            render_kwargs = self._render_kwargs()
             dashboard_fig, last_frame, clims, last_frame_2, clims_2 = preview_last_frame(
                 data, crop=(0, 0, 0, 0), crop_2=(0, 0, 0, 0) if params.get("camera_name_2") else None,
-                clim_pct=render_kwargs["clim_pct"])
+                clim_pct=clim_pct)
             plt.close(dashboard_fig)
-            frame = last_frame if slot == 1 else last_frame_2
-            frame_clims = clims if slot == 1 else clims_2
+            return (last_frame, clims) if slot == 1 else (last_frame_2, clims_2)
+
+        def on_error(exc):
+            self.app.report_error(exc)
+            self.app.status_var.set("Failed to load frame - see error dialog.")
+
+        self.app.run_bg(work, lambda result: self._show_crop_frame(slot, *result), on_error,
+                        group=f"video_crop_{slot}")
+
+    def _show_crop_frame(self, slot, frame, frame_clims):
+        try:
+            from ndnf_pipeline.plot.videography_plots import _prepare_frame
             rgb = _prepare_frame(frame, (0, 0, 0, 0), frame_clims)
             h, w = frame.shape[:2]
             fig, ax = plt.subplots(figsize=(7, max(4.0, 7 * h / w)))
@@ -1442,21 +1743,27 @@ class VideoGenerationTab(ttk.Frame):
         if params is None:
             return
         self.app.status_var.set("Building preview...")
-        self.app.update_idletasks()
-        try:
+        render_kwargs = self._render_kwargs()
+        crop = self._cam[1]["crop"]
+        crop_2 = self._cam[2]["crop"] if params.get("camera_name_2") else None
+
+        def work():
             from ndnf_pipeline.plot.videography_plots import load_trial_video_data, preview_last_frame
             data = load_trial_video_data(**params)
-            render_kwargs = self._render_kwargs()
-            crop_2 = self._cam[2]["crop"] if params.get("camera_name_2") else None
             fig, last_frame, clims, last_frame_2, clims_2 = preview_last_frame(
-                data, crop=self._cam[1]["crop"], crop_2=crop_2, **render_kwargs)
-            self._preview_clims = clims
-            self._preview_clims_2 = clims_2
+                data, crop=crop, crop_2=crop_2, **render_kwargs)
+            return fig, clims, clims_2
+
+        def on_success(result):
+            fig, self._preview_clims, self._preview_clims_2 = result
             self._show_preview_window(fig)
             self.app.status_var.set("Preview ready.")
-        except Exception as exc:
+
+        def on_error(exc):
             self.app.report_error(exc)
             self.app.status_var.set("Preview failed - see error dialog.")
+
+        self.app.run_bg(work, on_success, on_error, group="video_preview")
 
     def _show_preview_window(self, fig):
         """Show fig in its own Toplevel, sized to its true aspect ratio (capped so it fits on
@@ -1495,8 +1802,9 @@ class VideoGenerationTab(ttk.Frame):
             camera_suffix = f"{camera}+{self.camera_2_var.get()}"
         quality = self.quality_var.get()
         default_name = f"video_{quality}.mp4"
-        if subject_id and session is not None and self._inherited_block is not None and camera:
-            default_name = (f"{subject_id}_s{session}_b{self._inherited_block}_"
+        if subject_id and session is not None and self._inherited_ready and camera:
+            block_label = f"b{self._inherited_block}" if self._inherited_block is not None else "allblocks"
+            default_name = (f"{subject_id}_s{session}_{block_label}_"
                              f"t{self._inherited_trial_start}-{self._inherited_trial_end}_"
                              f"{camera_suffix}_{quality}.mp4")
         cfg = dj_connection.load_gui_config()
@@ -1532,13 +1840,30 @@ class VideoGenerationTab(ttk.Frame):
         self.render_progress.config(mode="indeterminate")
         self.render_progress.start(50)
         self._render_progress_state = (0, 0)
+        self.app.status_var.set("Loading the video data...")
+
+        def on_data_error(exc):
+            self.render_progress.stop()
+            self.render_button.config(state="normal")
+            self.app.report_error(exc)
+            self.app.status_var.set("Render failed - see error dialog.")
+
+        def load():
+            from ndnf_pipeline.plot.videography_plots import load_trial_video_data
+            return load_trial_video_data(**params)
+
+        # the database reads go through the app's worker (the connection isn't thread-safe);
+        # the render thread below only reads the video files and draws frames
+        self.app.run_bg(load, lambda data: self._start_render_thread(
+            data, output_path, fps, speed, crop, crop_2, clims, clims_2, bitrate, render_kwargs), on_data_error)
+
+    def _start_render_thread(self, data, output_path, fps, speed, crop, crop_2, clims, clims_2, bitrate,
+                             render_kwargs):
         self.app.status_var.set("Rendering video... this can take a while.")
 
         def work():
             try:
-                from ndnf_pipeline.plot.videography_plots import (
-                    load_trial_video_data, render_trial_video, save_render_params)
-                data = load_trial_video_data(**params)
+                from ndnf_pipeline.plot.videography_plots import render_trial_video, save_render_params
                 # called from the render worker thread, not the Tk main loop - so it only
                 # stashes the numbers; _poll_render_queue (running via after()) is what
                 # actually touches the render_progress widget
@@ -1583,6 +1908,231 @@ class VideoGenerationTab(ttk.Frame):
             self.app.report_error(payload)
 
 
+class DownloadDialog(tk.Toplevel):
+    """File > Download sessions...: save the picked sessions of a subject to a local folder, so
+    browsing them afterwards needs no network round trips (see offline_data.py). Optionally
+    includes what the Generate Video tab needs: the per-trial video data and the raw video files.
+
+    Downloaded sessions are read as they were when downloaded - Refresh doesn't refetch them;
+    downloading again does. The data download runs as one job per session on the app's
+    background worker (between the GUI's own fetches), the video copy on its own thread since
+    it only touches files.
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Download sessions")
+        self.geometry("520x520")
+        self.transient(app)
+        self._busy = False
+        self._copy_progress = queue.Queue()
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="both", expand=True)
+        row = ttk.Frame(top)
+        row.pack(fill="x")
+        ttk.Label(row, text="Subject:").pack(side="left")
+        self.subject_var = tk.StringVar(value=app.subject_var.get())
+        subject_cb = ttk.Combobox(row, textvariable=self.subject_var, state="readonly", width=20,
+                                  values=list(app.subject_cb["values"]))
+        subject_cb.pack(side="left", padx=4)
+        subject_cb.bind("<<ComboboxSelected>>", lambda e: self.load_sessions())
+
+        ttk.Label(top, text="Sessions (ctrl/shift-click for several):").pack(anchor="w", pady=(8, 2))
+        list_frame = ttk.Frame(top)
+        list_frame.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(list_frame, selectmode="extended", exportselection=False)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scrollbar.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="left", fill="y")
+        buttons = ttk.Frame(top)
+        buttons.pack(fill="x", pady=(4, 0))
+        ttk.Button(buttons, text="All", command=lambda: self.listbox.selection_set(0, "end")).pack(side="left")
+        ttk.Button(buttons, text="None", command=lambda: self.listbox.selection_clear(0, "end")).pack(
+            side="left", padx=4)
+
+        self.include_videos = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="Include videos (video files + data for the Generate Video tab)",
+                        variable=self.include_videos).pack(anchor="w", pady=(8, 0))
+
+        actions = ttk.Frame(top)
+        actions.pack(fill="x", pady=(8, 0))
+        self.download_btn = ttk.Button(actions, text="Download to folder...", command=self.start_download)
+        self.download_btn.pack(side="left")
+        self.remove_btn = ttk.Button(actions, text="Remove local copy", command=self.remove_selected)
+        self.remove_btn.pack(side="left", padx=4)
+        ttk.Button(actions, text="Close", command=self.destroy).pack(side="right")
+
+        self.progress = ttk.Progressbar(top, mode="determinate")
+        self.progress.pack(fill="x", pady=(8, 0))
+        self.status_var = tk.StringVar(value="Downloaded sessions are marked (local). Refresh doesn't "
+                                             "refetch them - download again to update one.")
+        ttk.Label(top, textvariable=self.status_var, wraplength=490, justify="left").pack(anchor="w", pady=(4, 0))
+
+        self._sessions = []  # (session, session_date) per listbox row
+        self.load_sessions()
+
+    def load_sessions(self):
+        subject_id = self.subject_var.get()
+        self.listbox.delete(0, "end")
+        self._sessions = []
+        if not subject_id:
+            return
+
+        def work():
+            return (self.app.experiment.Session() & {"subject_id": subject_id}).fetch(
+                "session", "session_date", order_by="session DESC")
+
+        def on_success(result):
+            if not self.winfo_exists() or subject_id != self.subject_var.get():
+                return
+            sessions, dates = result
+            downloaded = offline_data.downloaded_sessions(subject_id)
+            self._sessions = list(zip(sessions.tolist(), dates))
+            for session, date in self._sessions:
+                entry = downloaded.get(session)
+                if entry is None:
+                    label = f"{session} — {date}"
+                else:
+                    videos = ", with videos" if entry["videos"] else ""
+                    label = f"{session} — {date}   (local{videos}, {entry['downloaded_at'][:10]})"
+                self.listbox.insert("end", label)
+
+        self.app.run_bg(work, on_success, group="download_dialog_sessions")
+
+    def _selected(self):
+        return [self._sessions[i] for i in self.listbox.curselection()]
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        self.download_btn.config(state=state)
+        self.remove_btn.config(state=state)
+
+    def start_download(self):
+        subject_id = self.subject_var.get()
+        selected = self._selected()
+        if not subject_id or not selected:
+            messagebox.showinfo("Nothing selected", "Pick one or more sessions to download.", parent=self)
+            return
+        dirs = offline_data.download_dirs()
+        folder = filedialog.askdirectory(
+            parent=self, title="Download sessions to folder",
+            initialdir=str(dirs[-1]) if dirs else str(Path.home()))
+        if not folder:
+            return
+        folder = Path(folder)
+        include_videos = self.include_videos.get()
+        offline_data.register_download_dir(folder)
+        self._set_busy(True)
+        self.progress.config(maximum=len(selected), value=0)
+        all_videos = []
+        problems = []
+
+        def download_next(i):
+            if i == len(selected):
+                on_data_done()
+                return
+            session, date = selected[i]
+            self.status_var.set(f"Downloading {subject_id} session {session} ({i + 1}/{len(selected)})...")
+
+            def work():
+                return offline_data.download_session_data(
+                    self.app.experiment, folder, subject_id, session, include_videos)
+
+            def on_success(result):
+                keys, video_files, session_problems = result
+                videos = video_files if include_videos else []
+                offline_data.record_download(folder, subject_id, session, date, keys, videos)
+                all_videos.extend(videos)
+                problems.extend(f"s{session} {p}" for p in session_problems)
+                if self.winfo_exists():
+                    self.progress.config(value=i + 1)
+                download_next(i + 1)
+
+            def on_error(exc):
+                self.app.report_error(exc)
+                if self.winfo_exists():
+                    self._set_busy(False)
+                    self.status_var.set(f"Download failed at session {session} - see error dialog. "
+                                        f"Sessions before it were saved.")
+                self.app.populate_sessions()
+
+            self.app.run_bg(work, on_success, on_error)
+
+        def on_data_done():
+            if all_videos:
+                self.status_var.set(f"Copying {len(all_videos)} video file(s)...")
+                threading.Thread(target=copy_videos, daemon=True).start()
+                self.after(200, poll_copy)
+            else:
+                finish()
+
+        def copy_videos():
+            try:
+                offline_data.copy_videos(all_videos, folder,
+                                         progress=lambda done, total: self._copy_progress.put((done, total)))
+                self._copy_progress.put("done")
+            except Exception as exc:
+                self._copy_progress.put(exc)
+
+        def poll_copy():
+            try:
+                while True:
+                    item = self._copy_progress.get_nowait()
+                    if item == "done":
+                        finish()
+                        return
+                    if isinstance(item, Exception):
+                        self.app.report_error(item)
+                        finish(f"Video copy failed - see error dialog. The data was saved; "
+                               f"download again with videos to retry.")
+                        return
+                    done, total = item
+                    if self.winfo_exists():
+                        self.progress.config(maximum=max(total, 1), value=done)
+                        self.status_var.set(f"Copying videos: {done / 1024 ** 3:.2f} of "
+                                            f"{total / 1024 ** 3:.2f} GB")
+            except queue.Empty:
+                pass
+            self.after(200, poll_copy)
+
+        def finish(message=None):
+            self.app.populate_sessions()
+            if not self.winfo_exists():
+                return
+            self._set_busy(False)
+            self.load_sessions()
+            if message is None:
+                message = f"Downloaded {len(selected)} session(s) to {folder}."
+                if problems:
+                    message += (f" {len(problems)} view(s) couldn't be built (they fail the same way "
+                                f"in the GUI), e.g. {problems[0]}")
+            self.status_var.set(message)
+
+        download_next(0)
+
+    def remove_selected(self):
+        subject_id = self.subject_var.get()
+        downloaded = offline_data.downloaded_sessions(subject_id)
+        selected = [session for session, _ in self._selected() if session in downloaded]
+        if not selected:
+            messagebox.showinfo("Nothing to remove", "None of the selected sessions are downloaded.", parent=self)
+            return
+        if not messagebox.askyesno(
+                "Remove local copy",
+                f"Delete the local copy of {len(selected)} session(s)? They'll be read from the "
+                f"database again.", parent=self):
+            return
+        for session in selected:
+            offline_data.remove_download(downloaded[session]["folder"], subject_id, session)
+        self.status_var.set(f"Removed the local copy of {len(selected)} session(s).")
+        self.load_sessions()
+        self.app.populate_sessions()
+
+
 class BehaviorGUI(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1592,12 +2142,28 @@ class BehaviorGUI(tk.Tk):
         self.lab = None
         self.experiment = None
         self._sessions_by_label = {}
-        self._busy_depth = 0
         self._debounce_jobs = {}    # widget -> pending after() id
-        self._deferred_plots = {}   # panel -> (tab, work_fn): plots of hidden tabs, drawn when the tab is shown
+        self._deferred_plots = {}   # panel -> (tab, work_fn, on_result): plots of hidden tabs, drawn when the tab is shown
+
+        # background-task infrastructure: DataJoint fetches and matplotlib figure building are
+        # both slow enough (network round-trips, plot layout) that doing them on the Tk main
+        # thread visibly freezes the UI -- every call site that queries the database goes through
+        # run_bg()/run_plot(), which hands the work to a single serial worker thread (one thread,
+        # not a pool: DataJoint connections and the Agg-backend matplotlib globals used here
+        # aren't safe for concurrent access) and delivers the result back on the main thread via
+        # after()-polling. Nothing on the main thread may query the database directly.
+        self._bg_lock = threading.Lock()
+        self._bg_queue = queue.Queue()
+        self._bg_results = queue.Queue()
+        self._bg_request_seq = 0
+        self._bg_pending = {}       # request_id -> (on_success, on_error, group)
+        self._bg_group_active = {}  # group -> request_id of the only one worth running/delivering
+        threading.Thread(target=self._bg_worker, daemon=True).start()
+        self.after(50, self._poll_bg_results)
 
         self._build_menu()
         self._build_top_bar()
+        self._build_training_log()
         self._build_shared_force_controls()
         self._build_tabs()
         self._build_status_bar()
@@ -1609,7 +2175,8 @@ class BehaviorGUI(tk.Tk):
         menubar = tk.Menu(self)
         file_menu = tk.Menu(menubar, tearoff=False)
         file_menu.add_command(label="Change DataJoint config...", command=self.change_dj_config)
-        file_menu.add_command(label="Reload subjects", command=self.reload_subjects)
+        file_menu.add_command(label="Reload subjects", command=lambda: self.reload_subjects(force=True))
+        file_menu.add_command(label="Download sessions...", command=self.open_download_dialog)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.destroy)
         menubar.add_cascade(label="File", menu=file_menu)
@@ -1622,13 +2189,13 @@ class BehaviorGUI(tk.Tk):
         self.subject_var = tk.StringVar()
         self.subject_cb = ttk.Combobox(bar, textvariable=self.subject_var, state="readonly", width=20)
         self.subject_cb.pack(side="left", padx=(4, 16))
-        self.subject_cb.bind("<<ComboboxSelected>>", lambda e: self.run_busy(self.on_subject_selected))
+        self.subject_cb.bind("<<ComboboxSelected>>", lambda e: self.on_subject_selected())
 
         ttk.Label(bar, text="Session(s):").pack(side="left")
         session_frame = ttk.Frame(bar)
         session_frame.pack(side="left", padx=(4, 4))
         self.session_listbox = tk.Listbox(session_frame, selectmode="extended", exportselection=False,
-                                           width=26, height=4)
+                                          width=34, height=4)
         session_scrollbar = ttk.Scrollbar(session_frame, orient="vertical", command=self.session_listbox.yview)
         self.session_listbox.configure(yscrollcommand=session_scrollbar.set)
         self.session_listbox.pack(side="left")
@@ -1636,6 +2203,62 @@ class BehaviorGUI(tk.Tk):
         self.session_listbox.bind("<<ListboxSelect>>",
                                   lambda e: self.debounce(self.session_listbox, self.on_session_selected))
         ttk.Label(bar, text="(ctrl/shift-click to compare several)", foreground="gray").pack(side="left", padx=(4, 16))
+        # whether the selected session(s) ran with the Instantaneous setting ON - stored per block
+        # as Block.feedback_type ('*_position' = instantaneous, '*_speed' = accumulating)
+        self.instantaneous_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.instantaneous_var, justify="left").pack(side="left")
+
+    def _build_training_log(self):
+        """Read-only box with the NDNF procedures sheet's training-log entries (weight, water,
+        training type, rig, preset, reward type, notes, behavior notes) for each selected
+        session's date."""
+        frame = ttk.LabelFrame(self, text="Training log (NDNF procedures sheet)")
+        frame.pack(fill="x", padx=8, pady=(0, 6))
+        self.training_log_text = tk.Text(frame, height=4, wrap="word", relief="flat",
+                                         background=self.cget("background"), font=("TkDefaultFont", 9))
+        log_scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.training_log_text.yview)
+        self.training_log_text.configure(yscrollcommand=log_scrollbar.set, state="disabled")
+        self.training_log_text.tag_configure("head", font=("TkDefaultFont", 9, "bold"))
+        self.training_log_text.tag_configure("muted", foreground="gray")
+        self.training_log_text.pack(side="left", fill="x", expand=True, padx=(4, 0), pady=2)
+        log_scrollbar.pack(side="left", fill="y")
+
+    def _set_training_log(self, chunks):
+        """chunks: [(text, tag or None)]"""
+        widget = self.training_log_text
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        for text, tag in chunks:
+            widget.insert("end", text, tag or ())
+        widget.configure(state="disabled")
+
+    def update_training_log(self):
+        subject_id = self.subject_var.get() or None
+        sessions = self.get_selected_sessions()
+        self._set_training_log([])
+        if subject_id is None or not sessions:
+            return
+        self._set_training_log([("Loading...", "muted")])
+        experiment, lab = self.experiment, self.lab
+
+        def work():
+            results = [(session, *offline_data.session_procedures_log(experiment, lab, subject_id, session))
+                       for session in sessions]
+            for _, _, entries, _ in results:
+                for e in entries:
+                    # live lookup in the Telekinesis presets folder; a downloaded session keeps
+                    # the match saved at download time when that folder isn't on this computer
+                    try:
+                        match = offline_data.preset_instantaneous(e["preset"])
+                    except Exception:
+                        match = None
+                    if match is not None or "preset_match" not in e:
+                        e["preset_match"] = match
+            return results
+
+        self.run_bg(work, lambda results: self._set_training_log(_training_log_chunks(results)),
+                    lambda exc: self._set_training_log([(f"Training log unavailable: {exc}", "muted")]),
+                    group="training_log")
 
     def _build_shared_force_controls(self):
         """Epoch selection and trace filtering apply to force data, not to a specific tab, so
@@ -1667,32 +2290,33 @@ class BehaviorGUI(tk.Tk):
         block_session, block = self.block_detail_tab.get_selected_session_block()
         if block is not None:
             session = block_session
-        else:
-            try:
-                blocks = sorted((self.experiment.Block()
-                                  & {"subject_id": subject_id, "session": session}).fetch("block").tolist())
-            except Exception as exc:
-                self.report_error(exc)
-                self.filter_controls.set_sample_interval(None)
-                return
-            block = blocks[0] if blocks else None
-        if block is None:
-            self.filter_controls.set_sample_interval(None)
-            return
+        experiment = self.experiment
         from ndnf_pipeline.plot.behavior_plots import estimate_force_sample_interval
 
-        try:
-            sample_interval_s = estimate_force_sample_interval(subject_id, session, block)
-        except Exception as exc:
+        def work():
+            resolved_block = block
+            # "All blocks" mode has no single block of its own either - same fallback as no
+            # block picked yet
+            if resolved_block is None or resolved_block == ALL_BLOCKS:
+                blocks = offline_data.session_blocks(experiment, subject_id, session)
+                resolved_block = blocks[0] if blocks else None
+            if resolved_block is None:
+                return None
+            return estimate_force_sample_interval(subject_id, session, resolved_block)
+
+        def on_error(exc):
             self.report_error(exc)
-            sample_interval_s = None
-        self.filter_controls.set_sample_interval(sample_interval_s)
+            self.filter_controls.set_sample_interval(None)
+
+        self.run_bg(work, self.filter_controls.set_sample_interval, on_error, group="sample_interval")
 
     def _build_tabs(self):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.session_overview_tab = SessionOverviewTab(self.notebook, self)
         self.block_detail_tab = BlockDetailTab(self.notebook, self)
+        self.subject_trend_tab = SubjectTrendTab(self.notebook, self)
+        self.trials_per_mouse_tab = TrialsPerMouseTab(self.notebook, self)
         self.water_restriction_tab = WaterRestrictionTab(self.notebook, self)
         self.water_status_tab = WaterStatusTab(self.notebook, self)
         self.water_plan_tab = WaterPlanTab(self.notebook, self)
@@ -1700,31 +2324,33 @@ class BehaviorGUI(tk.Tk):
         self.video_generation_tab = VideoGenerationTab(self.notebook, self)
         self.notebook.add(self.session_overview_tab, text="Session Overview")
         self.notebook.add(self.block_detail_tab, text="Block Detail")
+        self.notebook.add(self.subject_trend_tab, text="Subject Trend")
+        self.notebook.add(self.trials_per_mouse_tab, text="Trials per Mouse")
         self.notebook.add(self.water_restriction_tab, text="Water Restriction")
         self.notebook.add(self.water_status_tab, text="Water Status")
         self.notebook.add(self.water_plan_tab, text="Water Plan")
         self.notebook.add(self.environment_tab, text="Environment")
         self.notebook.add(self.video_generation_tab, text="Generate Video")
-        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.water_restriction_tab,
-                       self.water_status_tab, self.water_plan_tab, self.environment_tab, self.video_generation_tab)
+        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
+                      self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
+                      self.water_plan_tab, self.environment_tab, self.video_generation_tab)
         # the video tab inherits its block/trial selection from Block Detail, which can change
         # without a session change (different block, different trial selection) — resync on
         # every tab switch so it's never showing a stale block/trial range
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _on_tab_changed(self, event):
-        with self.busy():
-            tab = self._current_tab()
-            if tab in (self.water_restriction_tab, self.water_plan_tab):
-                tab.apply_shared()
-            if tab is self.environment_tab:
-                self.environment_tab.on_shown()
-            if tab is self.video_generation_tab:
-                self.video_generation_tab.sync_from_block_detail()
-            # plots requested while this tab was hidden (anything replotted above already dropped its entry)
-            for panel, (owner, work_fn) in list(self._deferred_plots.items()):
-                if owner is tab:
-                    self.run_plot(work_fn, panel)
+        tab = self._current_tab()
+        if tab in (self.water_restriction_tab, self.water_plan_tab):
+            tab.apply_shared()
+        if tab is self.environment_tab:
+            self.environment_tab.on_shown()
+        if tab is self.video_generation_tab:
+            self.video_generation_tab.sync_from_block_detail()
+        # plots requested while this tab was hidden (anything replotted above already dropped its entry)
+        for panel, (owner, work_fn, on_result) in list(self._deferred_plots.items()):
+            if owner is tab:
+                self.run_plot(work_fn, panel, on_result=on_result)
 
     def _current_tab(self):
         try:
@@ -1757,17 +2383,30 @@ class BehaviorGUI(tk.Tk):
 
     def connect(self, dj_config_path):
         self.status_var.set(f"Connecting using {dj_config_path} ...")
-        self.update_idletasks()
-        try:
-            conn, lab, experiment = dj_connection.connect(dj_config_path)
-        except Exception as exc:
+
+        def on_success(result):
+            conn_user, lab, experiment = result
+            self.lab = lab
+            self.experiment = experiment
+            self.status_var.set(f"Connected as {conn_user}  |  config: {dj_config_path}")
+            self.reload_subjects()
+
+        def on_error(exc):
             self.report_error(exc)
             self.status_var.set("Connection failed. Use File > Change DataJoint config...")
+
+        def work():
+            conn, lab, experiment = dj_connection.connect(dj_config_path)
+            offline_data.register_saved_download_dirs()
+            return conn.get_user(), lab, experiment
+
+        self.run_bg(work, on_success, on_error)
+
+    def open_download_dialog(self):
+        if self.experiment is None:
+            messagebox.showinfo("Not connected", "Connect to the database first.")
             return
-        self.lab = lab
-        self.experiment = experiment
-        self.status_var.set(f"Connected as {conn.get_user()}  |  config: {dj_config_path}")
-        self.reload_subjects()
+        DownloadDialog(self)
 
     def change_dj_config(self):
         path = self.prompt_for_dj_config()
@@ -1778,22 +2417,31 @@ class BehaviorGUI(tk.Tk):
                 "application for the new connection to take effect.")
 
     # --- subject / session population ---
-    def reload_subjects(self):
+    def reload_subjects(self, force=False):
         if self.lab is None:
             return
-        try:
-            subject_ids = sorted(self.lab.Subject.fetch("subject_id").tolist())
-        except Exception as exc:
-            self.report_error(exc)
-            return
-        self.subject_cb["values"] = subject_ids
-        if subject_ids and self.subject_var.get() not in subject_ids:
-            self.subject_var.set(self._most_recent_subject(subject_ids))
-        if subject_ids:
-            self.on_subject_selected()
+        if force:
+            dj_connection.query_cache.clear()  # Reload button: always go back to the database
+        lab = self.lab
+
+        def work():
+            subject_ids = sorted(lab.Subject.fetch("subject_id").tolist())
+            most_recent = self._most_recent_subject(subject_ids) if subject_ids else None
+            return subject_ids, most_recent
+
+        def on_success(result):
+            subject_ids, most_recent = result
+            self.subject_cb["values"] = subject_ids
+            if subject_ids and self.subject_var.get() not in subject_ids:
+                self.subject_var.set(most_recent)
+            if subject_ids:
+                self.on_subject_selected()
+
+        self.run_bg(work, on_success, group="reload_subjects")
 
     def _most_recent_subject(self, subject_ids):
-        """Subject with the most recent session, falling back to the first subject alphabetically."""
+        """Subject with the most recent session, falling back to the first subject alphabetically.
+        Called from reload_subjects' background worker, not the main thread."""
         try:
             subs, dates, times = self.experiment.Session().fetch('subject_id', 'session_date', 'session_time')
         except Exception:
@@ -1812,26 +2460,59 @@ class BehaviorGUI(tk.Tk):
         self.session_listbox.delete(0, "end")
         self._sessions_by_label = {}
         if not subject_id or self.experiment is None:
-            self._notify_tabs("on_session_changed")
+            self.on_session_selected()
             return
-        try:
-            sessions, dates = (self.experiment.Session() & {"subject_id": subject_id}).fetch(
+        experiment = self.experiment
+
+        def work():
+            return (experiment.Session() & {"subject_id": subject_id}).fetch(
                 "session", "session_date", order_by="session DESC")
-        except Exception as exc:
-            self.report_error(exc)
-            return
-        labels = [f"{s} — {d}" for s, d in zip(sessions, dates)]
-        self._sessions_by_label = dict(zip(labels, sessions.tolist()))
-        for label in labels:
-            self.session_listbox.insert("end", label)
-        # default to the most recent session only - multi-session comparison is opt-in
-        # (ctrl/shift-click more sessions in the listbox)
-        if labels:
-            self.session_listbox.selection_set(0)
-        self.on_session_selected()
+
+        def on_success(result):
+            sessions, dates = result
+            downloaded = offline_data.downloaded_sessions(subject_id)
+            labels = [f"{s} — {d}" + ("  (local)" if s in downloaded else "")
+                      for s, d in zip(sessions.tolist(), dates)]
+            self._sessions_by_label = dict(zip(labels, sessions.tolist()))
+            for label in labels:
+                self.session_listbox.insert("end", label)
+            # default to the most recent session only - multi-session comparison is opt-in
+            # (ctrl/shift-click more sessions in the listbox)
+            if labels:
+                self.session_listbox.selection_set(0)
+            self.on_session_selected()
+
+        self.run_bg(work, on_success, group="populate_sessions")
 
     def on_session_selected(self):
+        self.update_instantaneous_label()
+        self.update_training_log()
         self._notify_tabs("on_session_changed")
+
+    def update_instantaneous_label(self):
+        """Show whether each selected session ran with the Instantaneous setting ON or OFF
+        (per block, when a session mixes both), from Block.feedback_type."""
+        subject_id = self.subject_var.get() or None
+        sessions = self.get_selected_sessions()
+        self.instantaneous_var.set("")
+        if subject_id is None or not sessions:
+            return
+        experiment = self.experiment
+
+        def work():
+            return [(session, offline_data.session_block_feedback_types(experiment, subject_id, session))
+                    for session in sessions]
+
+        def on_success(results):
+            described = [(s, offline_data.describe_instantaneous(block_types)) for s, block_types in results]
+            if len(described) == 1:
+                text = f"Instantaneous: {described[0][1]}"
+            else:
+                text = "Instantaneous:\n" + "\n".join(f"s{s}: {d}" for s, d in described)
+            self.instantaneous_var.set(text)
+
+        self.run_bg(work, on_success, lambda exc: self.instantaneous_var.set("Instantaneous: unknown"),
+                    group="instantaneous_label")
 
     def _notify_tabs(self, hook_name):
         for tab in self._tabs:
@@ -1846,103 +2527,137 @@ class BehaviorGUI(tk.Tk):
 
     def get_selected_subject_session(self):
         """Subject + the "primary" (first) selected session, for tabs that only need one -
-        Water Restriction / Water Status use just the subject, and the
+        Subject Trend / Water Restriction / Water Status use just the subject, and the
         shared sample-interval hint falls back to this when Block Detail has no block picked."""
         subject_id = self.subject_var.get() or None
         sessions = self.get_selected_sessions()
         return subject_id, (sessions[0] if sessions else None)
 
-    # --- plotting / error helpers ---
-    def run_plot(self, work_fn, panel):
-        """Draw work_fn() into panel. A panel on a hidden tab is only drawn once its tab is shown
-        (the latest request per panel is kept), so a selection change replots just the visible tab."""
+    # --- background work / plotting / error helpers ---
+    def run_bg(self, fn, on_success, on_error=None, group=None):
+        """Run fn() on the background worker thread; on completion, on_success(result) (or
+        on_error(exc), defaulting to report_error) is called on the main thread. If `group` is
+        given, only the most recently submitted request in that group is actually run and
+        delivered -- an in-flight fetch/plot for the same group that gets superseded by a newer
+        one (e.g. the session selection changing again before the first fetch returns) is
+        silently dropped instead of landing late and clobbering the newer result."""
+        with self._bg_lock:
+            self._bg_request_seq += 1
+            request_id = self._bg_request_seq
+            if group is not None:
+                self._bg_group_active[group] = request_id
+            self._bg_pending[request_id] = (on_success, on_error, group)
+        self._bg_queue.put((request_id, group, fn))
+        return request_id
+
+    def _bg_worker(self):
+        while True:
+            request_id, group, fn = self._bg_queue.get()
+            with self._bg_lock:
+                superseded = group is not None and self._bg_group_active.get(group) != request_id
+                if superseded:
+                    self._bg_pending.pop(request_id, None)
+            if superseded:
+                continue
+            try:
+                result, status = fn(), "ok"
+            except Exception as exc:
+                result, status = exc, "error"
+            self._bg_results.put((request_id, status, result))
+
+    def _poll_bg_results(self):
+        try:
+            while True:
+                request_id, status, payload = self._bg_results.get_nowait()
+                with self._bg_lock:
+                    entry = self._bg_pending.pop(request_id, None)
+                    if entry is not None and entry[2] is not None \
+                            and self._bg_group_active.get(entry[2]) != request_id:
+                        entry = None  # a newer request in the same group superseded this one
+                if entry is None:
+                    # a superseded plot: close its figure, it will never be shown
+                    fig = payload[0] if isinstance(payload, tuple) and payload else payload
+                    if status == "ok" and isinstance(fig, plt.Figure):
+                        plt.close(fig)
+                    continue
+                on_success, on_error, _ = entry
+                try:
+                    if status == "ok":
+                        on_success(payload)
+                    else:
+                        (on_error or self.report_error)(payload)
+                except Exception as exc:   # a failing callback must not stop the polling loop
+                    self.report_error(exc)
+        except queue.Empty:
+            pass
+        self.after(50, self._poll_bg_results)
+
+    def run_plot(self, work_fn, panel, on_result=None):
+        """Draw work_fn() into panel, building the figure on the background worker. A panel on a
+        hidden tab is only drawn once its tab is shown (the latest request per panel is kept),
+        so a selection change replots just the visible tab. With on_result, work_fn returns
+        (fig, extra) and on_result(extra) is called on the main thread before the figure is shown
+        (for tables/labels computed alongside the plot)."""
         tab = panel
         while tab is not None and not any(tab is t for t in self._tabs):
             tab = tab.master
         if tab is not None and tab is not self._current_tab():
-            self._deferred_plots[panel] = (tab, work_fn)
+            self._deferred_plots[panel] = (tab, work_fn, on_result)
             return
         self._deferred_plots.pop(panel, None)
-        with self.busy():
-            self.status_var.set("Plotting...")
-            try:
-                fig = work_fn()
-            except Exception as exc:
-                self.report_error(exc)
-                self.status_var.set("Plot failed - see error dialog.")
-                return
+        self.status_var.set("Plotting...")
+
+        def on_success(result):
+            fig = result
+            if on_result is not None:
+                fig, extra = result
+                on_result(extra)
             panel.show_figure(fig)
             self.status_var.set("Ready.")
 
-    # --- responsiveness: settle multi-select clicks, block input while working ---
+        def on_error(exc):
+            self.report_error(exc)
+            self.status_var.set("Plot failed - see error dialog.")
+
+        self.run_bg(work_fn, on_success, on_error, group=panel)
+
     def debounce(self, widget, callback, delay_ms=SELECT_SETTLE_MS):
         """Run callback once no further call for this widget came within delay_ms (ctrl/shift-clicking
-        several items then triggers one refresh instead of one per click)."""
+        or dragging across several items then triggers one refresh instead of one per item)."""
         job = self._debounce_jobs.pop(widget, None)
         if job is not None:
             self.after_cancel(job)
 
         def fire():
             self._debounce_jobs.pop(widget, None)
-            self.run_busy(callback)
+            callback()
 
         self._debounce_jobs[widget] = self.after(delay_ms, fire)
 
-    def run_busy(self, callback):
-        with self.busy():
-            callback()
-
-    def _listboxes(self, widget=None):
-        for child in (widget or self).winfo_children():
-            if isinstance(child, tk.Listbox):
-                yield child
-            yield from self._listboxes(child)
-
-    @contextmanager
-    def busy(self):
-        """While the body runs (it blocks the event loop): busy cursor, lists greyed out, and every
-        mouse click on the window is swallowed by Tk's busy layer instead of being replayed afterwards.
-        Nested uses are free."""
-        self._busy_depth += 1
-        if self._busy_depth > 1:
-            try:
-                yield
-            finally:
-                self._busy_depth -= 1
-            return
-        greyed = []
-        try:
-            self.tk.call("tk", "busy", "hold", self, "-cursor", "watch")
-            for lb in self._listboxes():
-                greyed.append((lb, lb.cget("foreground")))
-                lb.configure(foreground="gray60")
-            self.update_idletasks()
-            yield
-        finally:
-            try:
-                # deliver the clicks queued during the work while the busy layer still covers the
-                # window, so they are dropped rather than applied to the lists afterwards
-                self.update()
-            finally:
-                self._busy_depth -= 1
-                for lb, fg in greyed:
-                    try:
-                        lb.configure(foreground=fg)
-                    except tk.TclError:
-                        pass
-                try:
-                    self.tk.call("tk", "busy", "forget", self)
-                except tk.TclError:
-                    pass
-
     def report_error(self, exc):
         # traceback.print_exc() would print nothing useful here ("NoneType: None"): it reads
-        # the *currently being handled* exception, but errors from the video-render worker
-        # thread arrive here later, via the render queue, from inside an after()-scheduled poll
-        # with no exception in flight - exc.__traceback__ is preserved on the exception object
-        # itself regardless of which thread/context it's reported from, so use that instead.
+        # the *currently being handled* exception, but errors from the worker threads arrive
+        # here later, via a queue, from inside an after()-scheduled poll with no exception in
+        # flight - exc.__traceback__ is preserved on the exception object itself regardless of
+        # which thread/context it's reported from, so use that instead.
         traceback.print_exception(exc)
         messagebox.showerror("Error", str(exc))
+
+
+def _training_log_chunks(results):
+    """[(text, tag)] for the training-log box, from [(session, session_date, entries, source)]."""
+    chunks = []
+    for session, session_date, entries, source in results:
+        chunks.append((f"Session {session} ({session_date})", "head"))
+        if source == "datajoint":
+            chunks.append(("  - sheet CSV not reachable, DataJoint log only "
+                           "(no training type / rig / preset / behavior notes)", "muted"))
+        chunks.append(("\n", None))
+        if not entries:
+            chunks.append(("  no training-log entry for this date\n", "muted"))
+        for e in entries:
+            chunks.append((offline_data.format_training_entry(e) + "\n", None))
+    return chunks
 
 
 def main():

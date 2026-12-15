@@ -63,6 +63,7 @@ sys.path.insert(0, str(GUIS_DIR))
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
+import offline_data
 
 
 class _Guard:
@@ -164,6 +165,20 @@ class EpochSelector(pn.Row):
 
     def get_selected_epochs(self):
         return tuple(epoch for epoch in self.EPOCHS if self.checkboxes[epoch].value)
+
+
+class PlotStyleControl(pn.Row):
+    """Line-vs-bar toggle for per-session trend plots."""
+
+    def __init__(self, on_change, default_style='line', **params):
+        self.style_select = pn.widgets.RadioButtonGroup(options={"Line": "line", "Bar": "bar"},
+                                                        value=default_style, width=130)
+        self.style_select.param.watch(lambda e: on_change(), "value")
+        super().__init__(pn.widgets.StaticText(value="Style:", margin=(8, 5)), self.style_select, **params)
+
+    @property
+    def style(self):
+        return self.style_select.value
 
 
 class TraceFilterControls(pn.Row):
@@ -302,6 +317,8 @@ class SessionOverviewTab:
         self.refresh()
 
     def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         subject_id = self.app.subject_select.value or None
@@ -324,12 +341,20 @@ class SessionOverviewTab:
         self.app.run_plot(work, self.pane)
 
 
+# sentinel stored in BlockDetailTab._blocks_by_label for its "All blocks" pseudo-entry -
+# distinguishable from any real block number (an int) so callers can tell them apart
+ALL_BLOCKS = "all"
+
+
 class BlockDetailTab:
-    """4-panel detail figure for a single block of the selected session.
+    """6-panel detail figure for a single block of the selected session, or (via the "All
+    blocks" entry in the block dropdown) for every block of the session laid out on one
+    continuous trial-number/session-time axis - so a trial selection can span a block
+    boundary, e.g. the last trial of one block through the first of the next.
 
     A trial multi-select restricts which trials feed the force-distribution and
-    trajectory panels; the performance (quiescence/response) panel always shows every
-    trial in the block regardless of that selection.
+    trajectory panels; the performance (quiescence/response) panel always shows every trial
+    in the block (or session, in "All blocks" mode) regardless of that selection.
     """
 
     title = "Block Detail"
@@ -338,7 +363,7 @@ class BlockDetailTab:
         self.app = app
         self._block_guard = _Guard()
         self._trial_guard = _Guard()
-        self._blocks_by_label = {}  # block_select label -> (session, block)
+        self._blocks_by_label = {}  # block_select label -> (session, block) or (session, ALL_BLOCKS)
         self.block_select = pn.widgets.Select(name="Block", options=[], width=130)
         self.range_control = UniformRangeControl(on_change=self.refresh)
         self.perf_controls = PerfAxisControls(on_change=self.refresh)
@@ -378,14 +403,20 @@ class BlockDetailTab:
         try:
             pairs = []
             for session in sessions:
-                blocks = sorted((self.app.experiment.Block()
-                                  & {"subject_id": subject_id, "session": session}).fetch("block").tolist())
+                blocks = offline_data.session_blocks(self.app.experiment, subject_id, session)
                 pairs.extend((session, block) for block in blocks)
         except Exception as exc:
             self.app.report_error(exc)
             return
         labels = [f"s{session} b{block}" if multi_session else str(block) for session, block in pairs]
         self._blocks_by_label = dict(zip(labels, pairs))
+        # "All blocks" lays every block of the session out on one continuous trial axis (see
+        # plot_session_force_figure) - only offered for a single selected session, since
+        # spanning several would make its target-LUT columns and trial list ambiguous about
+        # which session's blocks they belong to
+        if not multi_session and labels:
+            self._blocks_by_label["All blocks"] = (sessions[0], ALL_BLOCKS)
+            labels = labels + ["All blocks"]
         with self._block_guard:
             self.block_select.options = labels
             if labels:
@@ -404,7 +435,8 @@ class BlockDetailTab:
         self.refresh()
 
     def get_selected_session_block(self):
-        """(session, block) for whatever's currently picked in block_select, or (None, None)."""
+        """(session, block) for whatever's currently picked in block_select, or (None, None).
+        block is ALL_BLOCKS when the "All blocks" entry is picked."""
         return self._blocks_by_label.get(self.block_select.value, (None, None))
 
     def reload_trials(self):
@@ -414,19 +446,26 @@ class BlockDetailTab:
             with self._trial_guard:
                 self.trial_select.options = []
             return
-        key = {"subject_id": subject_id, "session": session, "block": block}
         try:
-            trials = sorted((self.app.experiment.BehaviorTrial() & key).fetch("trial").tolist())
+            if block == ALL_BLOCKS:
+                # every trial of the session, each row tagged with its own block so a boundary-
+                # spanning selection stays legible
+                rows = offline_data.session_trials_with_blocks(self.app.experiment, subject_id, session)
+            else:
+                rows = [(int(t), None) for t in offline_data.block_trials(self.app.experiment, subject_id,
+                                                                          session, block)]
         except Exception as exc:
             self.app.report_error(exc)
             return
         with self._trial_guard:
-            self.trial_select.options = [str(t) for t in trials]
+            # label shown -> trial number
+            self.trial_select.options = {(f"{t} (b{b})" if b is not None else str(t)): t for t, b in rows}
             self.trial_select.value = []
 
     def select_all_trials(self):
         with self._trial_guard:
-            self.trial_select.value = list(self.trial_select.options)
+            options = self.trial_select.options  # {label: trial number}, or [] when empty
+            self.trial_select.value = list(options.values()) if isinstance(options, dict) else list(options)
         self.refresh()
 
     def select_no_trials(self):
@@ -438,6 +477,8 @@ class BlockDetailTab:
         return [int(t) for t in self.trial_select.value]
 
     def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         subject_id = self.app.subject_select.value or None
@@ -445,20 +486,149 @@ class BlockDetailTab:
         if subject_id is None or session is None:
             return
         selected_trials = self.get_selected_trials()
-        from ndnf_pipeline.plot.behavior_plots import plot_block_force_figure
+        kwargs = dict(force_uniform_range=self.range_control.enabled,
+                      uniform_force_range=self.range_control.get_range(),
+                      perf_log_yscale=self.perf_controls.log_scale,
+                      perf_smoothing_window=self.perf_controls.get_smoothing_window(),
+                      trials=selected_trials or None,
+                      epochs=self.app.epoch_selector.get_selected_epochs(),
+                      **self.app.filter_controls.get_filter_kwargs())
 
-        def work():
-            return plot_block_force_figure(
-                subject_id, session, block,
-                force_uniform_range=self.range_control.enabled,
-                uniform_force_range=self.range_control.get_range(),
-                perf_log_yscale=self.perf_controls.log_scale,
-                perf_smoothing_window=self.perf_controls.get_smoothing_window(),
-                trials=selected_trials or None,
-                epochs=self.app.epoch_selector.get_selected_epochs(),
-                **self.app.filter_controls.get_filter_kwargs())
+        if block == ALL_BLOCKS:
+            from ndnf_pipeline.plot.behavior_plots import plot_session_force_figure
+
+            def work():
+                return plot_session_force_figure(subject_id, session, **kwargs)
+        else:
+            from ndnf_pipeline.plot.behavior_plots import plot_block_force_figure
+
+            def work():
+                return plot_block_force_figure(subject_id, session, block, **kwargs)
 
         self.app.run_plot(work, self.pane)
+
+
+class SubjectTrendTab:
+    """Trial count / session duration / reward count / success rate for the selected
+    subject's sessions -- a learning-curve view for judging day-to-day improvement. With
+    "Show all sessions" unticked, only the sessions selected in the session list are shown."""
+
+    title = "Subject Trend"
+
+    def __init__(self, app):
+        self.app = app
+        refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
+        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        self.all_sessions_cb = pn.widgets.Checkbox(name="Show all sessions", value=True)
+        self.all_sessions_cb.param.watch(lambda e: self.refresh(), "value")
+        self.style_control = PlotStyleControl(on_change=self.refresh)
+        self.pane = make_plot_pane()
+        self.panel = pn.Column(pn.Row(refresh_btn, self.auto_refresh_cb, self.all_sessions_cb, self.style_control),
+                               self.pane)
+
+    def on_subject_changed(self):
+        self.refresh()
+
+    def on_session_changed(self):
+        if not self.all_sessions_cb.value:
+            self.refresh()
+
+    def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
+        if not force and not self.auto_refresh_cb.value:
+            return
+        subject_id, _ = self.app.get_selected_subject_session()
+        if subject_id is None or self.app.experiment is None:
+            self.pane.object = None
+            return
+        sessions = None if self.all_sessions_cb.value else (self.app.get_selected_sessions() or None)
+        plot_style = self.style_control.style
+        from ndnf_pipeline.plot.behavior_plots import plot_subject_behavior_trend
+
+        def work():
+            return plot_subject_behavior_trend(self.app.experiment, subject_id, sessions=sessions,
+                                               plot_style=plot_style)
+
+        self.app.run_plot(work, self.pane)
+
+
+class TrialsPerMouseTab:
+    """Trials-per-mouse bar chart plus overlaid per-session trends, for a selectable set of mice."""
+
+    title = "Trials per Mouse"
+
+    def __init__(self, app):
+        self.app = app
+        self._mice_loaded = False
+        self._guard = _Guard()
+        self.mouse_select = pn.widgets.MultiSelect(name="Mice to show", options=[], size=20, width=170)
+        self.mouse_select.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
+        all_btn = pn.widgets.Button(name="All", width=70)
+        none_btn = pn.widgets.Button(name="None", width=70)
+        all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
+        none_btn.on_click(lambda e: self._select([]))
+        reload_btn = pn.widgets.Button(name="Reload mouse list", width=170)
+        reload_btn.on_click(lambda e: self.reload_mice(force=True))
+        refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
+        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
+        self.style_control = PlotStyleControl(on_change=self.refresh)
+
+        self.bar_pane = make_plot_pane()
+        self.trend_pane = make_plot_pane()
+        left = pn.Column(self.mouse_select, pn.Row(all_btn, none_btn), reload_btn,
+                         pn.Row(refresh_btn, self.auto_refresh_cb), width=190)
+        right = pn.Column(pn.pane.Markdown("**Total trials** (selected mice, or all mice if none selected)"),
+                          self.bar_pane,
+                          pn.pane.Markdown("**Session trends** (selected mice, color-coded)"),
+                          self.style_control, self.trend_pane)
+        self.panel = pn.Row(left, right)
+
+    def on_subject_changed(self):
+        # the mouse list only needs populating once a connection is established
+        if not self._mice_loaded:
+            self.reload_mice()
+
+    def reload_mice(self, force=False):
+        if self.app.lab is None or self.app.experiment is None:
+            return
+        if force:
+            dj_connection.query_cache.clear()  # Reload button: always go back to the database
+        try:
+            mouse_ids = sorted(self.app.lab.Subject.fetch("subject_id").tolist())
+            trial_nums = [len(self.app.experiment.SessionTrial() & {"subject_id": m}) for m in mouse_ids]
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        mice = [m for m, n in zip(mouse_ids, trial_nums) if n > 0]
+        previous = set(self.mouse_select.value)
+        with self._guard:
+            self.mouse_select.options = mice
+            self.mouse_select.value = [m for m in mice if m in previous]
+        self._mice_loaded = True
+        self.refresh()
+
+    def _select(self, mice):
+        with self._guard:
+            self.mouse_select.value = mice
+        self.refresh()
+
+    def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
+        if not force and not self.auto_refresh_cb.value:
+            return
+        if self.app.lab is None or self.app.experiment is None:
+            return
+        selected = list(self.mouse_select.value)
+        plot_style = self.style_control.style
+        from ndnf_pipeline.plot.behavior_plots import plot_trials_per_mouse, plot_subject_behavior_trends
+        self.app.run_plot(lambda: plot_trials_per_mouse(self.app.lab, self.app.experiment,
+                                                        subject_ids=selected or None), self.bar_pane)
+        self.app.run_plot(lambda: plot_subject_behavior_trends(self.app.experiment, selected,
+                                                               plot_style=plot_style), self.trend_pane)
 
 
 WR_RANGES = {"All": None, "Last 14 days": 14, "Last 30 days": 30, "Last 60 days": 60}
@@ -570,7 +740,9 @@ class WaterRestrictionTab(_SharedWRSelection):
             return
         from ndnf_pipeline.utils.water_restriction_model import load_measurements, load_behavior_days
         try:
-            self.meas = load_measurements(self.app.lab)
+            # weighings and water must never come from the query cache (see QueryCache.bypass)
+            with dj_connection.query_cache.bypass():
+                self.meas = load_measurements(self.app.lab)
         except Exception as exc:
             self.app.report_error(exc)
             return
@@ -617,6 +789,8 @@ class WaterRestrictionTab(_SharedWRSelection):
             return None
 
     def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         if self.meas is None:
@@ -671,6 +845,8 @@ class WaterStatusTab:
         self.refresh()
 
     def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         if self.app.lab is None:
@@ -682,7 +858,10 @@ class WaterStatusTab:
 
         def work():
             now = pd.Timestamp.now()
-            status = water_status(load_measurements(self.app.lab), now=now, institute=institute)
+            # the deadline must come from the latest log, never from the query cache
+            with dj_connection.query_cache.bypass():
+                meas = load_measurements(self.app.lab)
+            status = water_status(meas, now=now, institute=institute)
             overdue = status.loc[status["status"] == "OVERDUE", "epoch"].tolist()
             self.summary.object = (f"**{len(status)} mice on water restriction** (now {now:%Y-%m-%d %H:%M}). "
                                    + (f"<span style='color:red'>**OVERDUE - water immediately: {', '.join(overdue)}**</span>"
@@ -770,7 +949,8 @@ class WaterPlanTab(_SharedWRSelection):
         from ndnf_pipeline.utils.water_restriction_model import WaterPlanner
         self.app.status.object = "Loading water restriction data and the stored model fits..."
         try:
-            self.planner = WaterPlanner(self.app.lab)
+            with dj_connection.query_cache.bypass():   # weighings must be current
+                self.planner = WaterPlanner(self.app.lab)
         except Exception as exc:
             self.app.report_error(exc)
             return
@@ -827,6 +1007,8 @@ class WaterPlanTab(_SharedWRSelection):
     def refresh(self, *_, force=False):
         model = self.model_select.value
         self.model_info.object = self._models[model][1]
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         if self.planner is None:
@@ -925,8 +1107,9 @@ class EnvironmentTab:
         from ndnf_pipeline.utils.water_restriction_model import load_placements, load_sensor_readings
         from ndnf_pipeline.plot.water_plots import sensor_table
         try:
-            self.placements = load_placements(environment)
-            self.readings = load_sensor_readings(environment, placements=self.placements)
+            with dj_connection.query_cache.bypass():   # live sensor readings
+                self.placements = load_placements(environment)
+                self.readings = load_sensor_readings(environment, placements=self.placements)
         except Exception as exc:
             self.app.report_error(exc)
             return
@@ -946,6 +1129,8 @@ class EnvironmentTab:
         self.refresh()
 
     def refresh(self, *_, force=False):
+        if force:
+            dj_connection.query_cache.clear()  # Refresh button: always go back to the database
         if not force and not self.auto_refresh_cb.value:
             return
         if self.readings is None:
@@ -966,11 +1151,14 @@ class EnvironmentTab:
 # ---------------------------------------------------------------------------
 
 class VideoGenerationTab:
-    """Generate an annotated trial-range video for one block, with an interactive crop tool.
+    """Generate an annotated trial-range video for one block (or, via Block Detail's "All
+    blocks" entry, a range spanning a block boundary), with an interactive crop tool.
 
     The block and trial range are inherited from the Block Detail tab (its block dropdown and
-    its trial multi-select - "none selected" there means "every trial in the block") rather than
-    picked here, so the video always matches whatever block/trials you're already looking at.
+    its trial multi-select - "none selected" there means "every trial in the block/session")
+    rather than picked here, so the video always matches whatever block/trials you're already
+    looking at. In "All blocks" mode, the target-LUT overlay switches to match whichever block
+    the currently-playing trial belongs to.
 
     Cropping uses a HoloViews BoxEdit rectangle drawn over the loaded frame (drag corners/edges
     to resize, drag the body to move) in place of Tkinter's matplotlib RectangleSelector.
@@ -997,6 +1185,9 @@ class VideoGenerationTab:
         self._inherited_block = None
         self._inherited_trial_start = None
         self._inherited_trial_end = None
+        # separate from _inherited_block being None, which (once synced) legitimately means
+        # "All blocks" mode rather than "nothing picked yet"
+        self._inherited_ready = False
 
         self.inherited_label = pn.pane.Markdown(
             "*(switch to the Block Detail tab and pick a block first)*")
@@ -1109,9 +1300,7 @@ class VideoGenerationTab:
             self.camera_2_select.options = []
             return
         try:
-            from ndnf_pipeline import videography
-            cameras = sorted(set((videography.VideoRecording()
-                                   & {"subject_id": subject_id, "session": session}).fetch("device").tolist()))
+            cameras = offline_data.session_cameras(subject_id, session)
         except Exception as exc:
             self.app.report_error(exc)
             return
@@ -1140,14 +1329,18 @@ class VideoGenerationTab:
 
     def _sync_from_block_detail(self):
         """Re-read the Block Detail tab's block + trial selection (none selected there = every
-        trial in the block) and convert it into the block-relative trial_start/trial_end indices
-        load_trial_video_data expects. The session comes from whichever (session, block) Block
-        Detail currently has picked - not necessarily the app's "primary" selected session, once
-        more than one session is selected there."""
+        trial in the block/session) and convert it into the trial_start/trial_end
+        load_trial_video_data expects: block-relative indices for a single picked block, or
+        actual (session-absolute) trial numbers when Block Detail's "All blocks" entry is picked
+        - see load_trial_video_data's own docstring for why those two mean different things.
+        The session comes from whichever (session, block) Block Detail currently has picked -
+        not necessarily the app's "primary" selected session, once more than one is selected
+        there."""
         self._inherited_session = None
         self._inherited_block = None
         self._inherited_trial_start = None
         self._inherited_trial_end = None
+        self._inherited_ready = False
         subject_id = self.app.subject_select.value or None
         session, block = self.app.block_detail_tab.get_selected_session_block()
         if subject_id is None or session is None:
@@ -1155,10 +1348,10 @@ class VideoGenerationTab:
             self._update_default_filename()
             return
         block_label = self.app.block_detail_tab.block_select.value
+        all_blocks_mode = (block == ALL_BLOCKS)
         try:
-            all_trials = sorted((self.app.experiment.BehaviorTrial()
-                                  & {"subject_id": subject_id, "session": session, "block": block}
-                                  ).fetch("trial").tolist())
+            all_trials = offline_data.block_trials(self.app.experiment, subject_id, session,
+                                                   None if all_blocks_mode else block)
         except Exception as exc:
             self.app.report_error(exc)
             return
@@ -1173,9 +1366,14 @@ class VideoGenerationTab:
             self._update_default_filename()
             return
         self._inherited_session = session
-        self._inherited_block = block
-        self._inherited_trial_start = all_trials.index(min(chosen))
-        self._inherited_trial_end = all_trials.index(max(chosen))
+        self._inherited_block = None if all_blocks_mode else block
+        if all_blocks_mode:
+            self._inherited_trial_start = min(chosen)
+            self._inherited_trial_end = max(chosen)
+        else:
+            self._inherited_trial_start = all_trials.index(min(chosen))
+            self._inherited_trial_end = all_trials.index(max(chosen))
+        self._inherited_ready = True
         if selected:
             self.inherited_label.object = (f"Block {block_label}: trials {min(chosen)}-{max(chosen)} "
                                             f"({len(chosen)} of {len(all_trials)} selected)")
@@ -1193,8 +1391,9 @@ class VideoGenerationTab:
         if self.use_camera_2.value and self.camera_2_select.value:
             camera_suffix = f"{camera}+{self.camera_2_select.value}"
         quality = self.quality_select.value
-        if subject_id and session is not None and self._inherited_block is not None and camera:
-            return (f"{subject_id}_s{session}_b{self._inherited_block}_"
+        if subject_id and session is not None and self._inherited_ready and camera:
+            block_label = f"b{self._inherited_block}" if self._inherited_block is not None else "allblocks"
+            return (f"{subject_id}_s{session}_{block_label}_"
                     f"t{self._inherited_trial_start}-{self._inherited_trial_end}_"
                     f"{camera_suffix}_{quality}.mp4")
         return f"video_{quality}.mp4"
@@ -1220,7 +1419,7 @@ class VideoGenerationTab:
         if subject_id is None or session is None:
             self.app.report_error(RuntimeError("Select a subject and session first."))
             return None
-        if self._inherited_block is None:
+        if not self._inherited_ready:
             self.app.report_error(RuntimeError(
                 "Pick a block (and, optionally, trials) on the Block Detail tab first, "
                 "then click 'Refresh from Block Detail'."))
@@ -1382,13 +1581,24 @@ class VideoGenerationTab:
         self.render_progress.active = True
         self.render_progress.value = -1  # indeterminate until the first real (n_done, n_total) report arrives
         self._render_progress_state = (0, 0)
+        # the database reads happen here, on the server thread (the DataJoint connection isn't
+        # thread-safe); the render thread below only reads the video files and draws frames
+        self.app.status.object = "Loading the video data..."
+        try:
+            from ndnf_pipeline.plot.videography_plots import load_trial_video_data
+            data = load_trial_video_data(**params)
+        except Exception as exc:
+            self.render_btn.disabled = False
+            self.render_progress.active = False
+            self.render_progress.visible = False
+            self.app.report_error(exc)
+            self.app.status.object = "Render failed - see error notification."
+            return
         self.app.status.object = "Rendering video... this can take a while."
 
         def work():
             try:
-                from ndnf_pipeline.plot.videography_plots import (
-                    load_trial_video_data, render_trial_video, save_render_params)
-                data = load_trial_video_data(**params)
+                from ndnf_pipeline.plot.videography_plots import render_trial_video, save_render_params
                 # called from the render worker/polling thread, not Panel's event-loop thread -
                 # so it only stashes the numbers; _poll_render_queue (running on the event loop
                 # via add_periodic_callback) is what actually touches the render_progress widget
@@ -1438,6 +1648,190 @@ class VideoGenerationTab:
 # main app
 # ---------------------------------------------------------------------------
 
+class DownloadDialog:
+    """"Download sessions...": save the picked sessions of a subject to a folder on this machine
+    (the one running the server), so browsing them afterwards needs no database round trips (see
+    offline_data.py). Optionally includes what the Generate Video tab needs: the per-trial video
+    data and the raw video files.
+
+    Downloaded sessions are read as they were when downloaded - Refresh doesn't refetch them;
+    downloading again does. The data download runs one session per periodic-callback tick (so the
+    progress bar updates in between), the video copy on its own thread since it only touches files.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self._sessions = []          # (session, session_date) per option, in option order
+        self._poll = None
+        self._copy_progress = queue.Queue()
+        self.subject_select = pn.widgets.Select(name="Subject", options=[], width=180)
+        self.subject_select.param.watch(lambda e: self.load_sessions(), "value")
+        self.session_select = pn.widgets.MultiSelect(name="Sessions (ctrl/shift-click for several)", options={},
+                                                     size=12, width=460)
+        self.include_videos = pn.widgets.Checkbox(
+            name="Include videos (video files + data for the Generate Video tab)", value=False)
+        dirs = offline_data.download_dirs()
+        self.folder_input = pn.widgets.TextInput(name="Download folder (on the machine running this server)",
+                                                 value=str(dirs[-1]) if dirs else str(Path.home() / "ndnf_downloads"),
+                                                 width=460)
+        self.download_btn = pn.widgets.Button(name="Download", button_type="primary", width=110)
+        self.download_btn.on_click(lambda e: self.start_download())
+        self.remove_btn = pn.widgets.Button(name="Remove local copy", width=150)
+        self.remove_btn.on_click(lambda e: self.remove_selected())
+        self.progress = pn.indicators.Progress(value=0, max=1, width=460, visible=False)
+        self.message = pn.pane.Markdown("Downloaded sessions are marked (local). Refresh doesn't refetch them - "
+                                        "download again to update one.", styles={"font-size": "0.85em"})
+        self.modal = pn.Modal(pn.Column(self.subject_select, self.session_select, self.include_videos,
+                                        self.folder_input, pn.Row(self.download_btn, self.remove_btn),
+                                        self.progress, self.message),
+                              name="Download sessions")
+
+    def show(self):
+        if self.app.experiment is None:
+            pn.state.notifications.warning("Connect to the database first.")
+            return
+        self.subject_select.options = list(self.app.subject_select.options)
+        self.subject_select.value = self.app.subject_select.value
+        self.load_sessions()
+        self.modal.show()
+
+    def load_sessions(self):
+        subject_id = self.subject_select.value
+        self._sessions = []
+        if not subject_id or self.app.experiment is None:
+            self.session_select.options = {}
+            return
+        try:
+            sessions, dates = (self.app.experiment.Session() & {"subject_id": subject_id}).fetch(
+                "session", "session_date", order_by="session DESC")
+        except Exception as exc:
+            self.app.report_error(exc)
+            return
+        downloaded = offline_data.downloaded_sessions(subject_id)
+        options = {}
+        for session, date in zip(sessions.tolist(), dates):
+            entry = downloaded.get(session)
+            label = f"{session} — {date}"
+            if entry is not None:
+                videos = ", with videos" if entry["videos"] else ""
+                label += f"   (local{videos}, {entry['downloaded_at'][:10]})"
+            options[label] = session
+            self._sessions.append((session, date))
+        self.session_select.options = options
+        self.session_select.value = []
+
+    def _set_busy(self, busy):
+        self.download_btn.disabled = busy
+        self.remove_btn.disabled = busy
+
+    def start_download(self):
+        subject_id = self.subject_select.value
+        dates = dict(self._sessions)
+        selected = [(s, dates[s]) for s in self.session_select.value]
+        folder = (self.folder_input.value or "").strip()
+        if not subject_id or not selected or not folder:
+            pn.state.notifications.warning("Pick one or more sessions and a download folder.")
+            return
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        include_videos = self.include_videos.value
+        offline_data.register_download_dir(folder)
+        self._set_busy(True)
+        self.progress.visible = True
+        self.progress.max, self.progress.value = len(selected), 0
+        state = dict(i=0, videos=[], problems=[])
+
+        def step():
+            i = state["i"]
+            if i == len(selected):
+                self._poll.stop()
+                self._after_data(folder, subject_id, len(selected), state["videos"], state["problems"])
+                return
+            session, date = selected[i]
+            self.message.object = f"Downloading {subject_id} session {session} ({i + 1}/{len(selected)})..."
+            try:
+                keys, video_files, problems = offline_data.download_session_data(
+                    self.app.experiment, folder, subject_id, session, include_videos)
+            except Exception as exc:
+                self._poll.stop()
+                self.app.report_error(exc)
+                self._set_busy(False)
+                self.message.object = (f"Download failed at session {session} - see the error notification. "
+                                       f"Sessions before it were saved.")
+                self.app.populate_sessions()
+                return
+            videos = video_files if include_videos else []
+            offline_data.record_download(folder, subject_id, session, date, keys, videos)
+            state["videos"].extend(videos)
+            state["problems"].extend(f"s{session} {p}" for p in problems)
+            state["i"] = i + 1
+            self.progress.value = i + 1
+
+        self._poll = pn.state.add_periodic_callback(step, period=200)
+
+    def _after_data(self, folder, subject_id, n_sessions, videos, problems):
+        def finish(message=None):
+            self._set_busy(False)
+            self.progress.visible = False
+            self.load_sessions()
+            self.app.populate_sessions()
+            if message is None:
+                message = f"Downloaded {n_sessions} session(s) to {folder}."
+                if problems:
+                    message += (f" {len(problems)} view(s) couldn't be built (they fail the same way in the "
+                                f"GUI), e.g. {problems[0]}")
+            self.message.object = message
+
+        if not videos:
+            finish()
+            return
+        self.message.object = f"Copying {len(videos)} video file(s)..."
+
+        def copy():
+            try:
+                offline_data.copy_videos(videos, folder,
+                                         progress=lambda done, total: self._copy_progress.put((done, total)))
+                self._copy_progress.put("done")
+            except Exception as exc:
+                self._copy_progress.put(exc)
+
+        def poll():
+            try:
+                while True:
+                    item = self._copy_progress.get_nowait()
+                    if item == "done":
+                        self._poll.stop()
+                        finish()
+                        return
+                    if isinstance(item, Exception):
+                        self._poll.stop()
+                        self.app.report_error(item)
+                        finish("Video copy failed - see the error notification. The data was saved; "
+                               "download again with videos to retry.")
+                        return
+                    done, total = item
+                    self.progress.max, self.progress.value = max(int(total), 1), int(done)
+                    self.message.object = f"Copying videos: {done / 1024 ** 3:.2f} of {total / 1024 ** 3:.2f} GB"
+            except queue.Empty:
+                pass
+
+        threading.Thread(target=copy, daemon=True).start()
+        self._poll = pn.state.add_periodic_callback(poll, period=300)
+
+    def remove_selected(self):
+        subject_id = self.subject_select.value
+        downloaded = offline_data.downloaded_sessions(subject_id)
+        selected = [s for s in self.session_select.value if s in downloaded]
+        if not selected:
+            pn.state.notifications.info("None of the selected sessions are downloaded.")
+            return
+        for session in selected:
+            offline_data.remove_download(downloaded[session]["folder"], subject_id, session)
+        self.message.object = f"Removed the local copy of {len(selected)} session(s)."
+        self.load_sessions()
+        self.app.populate_sessions()
+
+
 class BehaviorGUI:
     def __init__(self):
         self.lab = None
@@ -1456,7 +1850,15 @@ class BehaviorGUI:
         self.session_select.param.watch(self._session_guard.wrap(lambda e: self.on_session_selected()), "value")
 
         reload_btn = pn.widgets.Button(name="Reload subjects", width=130)
-        reload_btn.on_click(lambda e: self.reload_subjects())
+        reload_btn.on_click(lambda e: self.reload_subjects(force=True))
+        self.download_dialog = DownloadDialog(self)
+        download_btn = pn.widgets.Button(name="Download sessions...", width=160)
+        download_btn.on_click(lambda e: self.download_dialog.show())
+        # whether the selected session(s) ran with the Instantaneous setting ON - stored per block
+        # as Block.feedback_type ('*_position' = instantaneous, '*_speed' = accumulating)
+        self.instantaneous = pn.pane.Markdown("", width=260)
+        # the NDNF procedures sheet's training-log entries for each selected session's date
+        self.training_log = pn.pane.Markdown("", styles={"font-size": "0.85em"})
         settings_btn = pn.widgets.Button(name="DataJoint config...", width=150)
         settings_btn.on_click(lambda e: self.settings_modal.show())
 
@@ -1469,8 +1871,11 @@ class BehaviorGUI:
                 self.config_file_selector, use_config_btn),
             name="DataJoint connection")
 
-        top_bar = pn.Row(self.subject_select, self.session_select, reload_btn,
-                          pn.Spacer(sizing_mode="stretch_width"), settings_btn)
+        top_bar = pn.Row(self.subject_select, self.session_select, self.instantaneous,
+                         pn.Column(reload_btn, download_btn),
+                         pn.Spacer(sizing_mode="stretch_width"), settings_btn)
+        training_log_card = pn.Card(self.training_log, title="Training log (NDNF procedures sheet)",
+                                    collapsed=False, sizing_mode="stretch_width")
 
         # Epoch selection and trace filtering apply to force data, not to a specific tab, so one
         # shared instance of each lives here (above the tabs) and is read by both Session
@@ -1482,13 +1887,16 @@ class BehaviorGUI:
 
         self.session_overview_tab = SessionOverviewTab(self)
         self.block_detail_tab = BlockDetailTab(self)
+        self.subject_trend_tab = SubjectTrendTab(self)
+        self.trials_per_mouse_tab = TrialsPerMouseTab(self)
         self.water_restriction_tab = WaterRestrictionTab(self)
         self.water_status_tab = WaterStatusTab(self)
         self.water_plan_tab = WaterPlanTab(self)
         self.environment_tab = EnvironmentTab(self)
         self.video_generation_tab = VideoGenerationTab(self)
-        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.water_restriction_tab,
-                      self.water_status_tab, self.water_plan_tab, self.environment_tab, self.video_generation_tab)
+        self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
+                      self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
+                      self.water_plan_tab, self.environment_tab, self.video_generation_tab)
 
         self.tabs_widget = pn.Tabs(*[(t.title, t.panel) for t in self._tabs], dynamic=False)
         # the video tab inherits its block/trial selection from Block Detail, which can change
@@ -1499,8 +1907,10 @@ class BehaviorGUI:
         self.layout = pn.Column(
             pn.pane.Markdown("# NDNF Behavior Pipeline Viewer"),
             top_bar,
+            training_log_card,
             shared_force_controls,
             self.settings_modal,
+            self.download_dialog.modal,
             self.tabs_widget,
             self.status,
         )
@@ -1531,10 +1941,11 @@ class BehaviorGUI:
         block_session, block = self.block_detail_tab.get_selected_session_block()
         if block is not None:
             session = block_session
-        else:
+        # "All blocks" mode has no single block of its own either - same fallback as no block
+        # picked yet
+        if block is None or block == ALL_BLOCKS:
             try:
-                blocks = sorted((self.experiment.Block()
-                                  & {"subject_id": subject_id, "session": session}).fetch("block").tolist())
+                blocks = offline_data.session_blocks(self.experiment, subject_id, session)
             except Exception as exc:
                 self.report_error(exc)
                 self.filter_controls.set_sample_interval(None)
@@ -1581,13 +1992,16 @@ class BehaviorGUI:
             return
         self.lab = lab
         self.experiment = experiment
+        offline_data.register_saved_download_dirs()
         self.status.object = f"Connected as {conn.get_user()}  |  config: {dj_config_path}"
         self.reload_subjects()
 
     # --- subject / session population ---
-    def reload_subjects(self):
+    def reload_subjects(self, force=False):
         if self.lab is None:
             return
+        if force:
+            dj_connection.query_cache.clear()  # Reload button: always go back to the database
         try:
             subject_ids = sorted(self.lab.Subject.fetch("subject_id").tolist())
         except Exception as exc:
@@ -1621,7 +2035,7 @@ class BehaviorGUI:
         if not subject_id or self.experiment is None:
             with self._session_guard:
                 self.session_select.options = []
-            self._notify_tabs("on_session_changed")
+            self.on_session_selected()
             return
         try:
             sessions, dates = (self.experiment.Session() & {"subject_id": subject_id}).fetch(
@@ -1629,7 +2043,9 @@ class BehaviorGUI:
         except Exception as exc:
             self.report_error(exc)
             return
-        labels = [f"{s} — {d}" for s, d in zip(sessions, dates)]
+        downloaded = offline_data.downloaded_sessions(subject_id)
+        labels = [f"{s} — {d}" + ("  (local)" if s in downloaded else "")
+                  for s, d in zip(sessions.tolist(), dates)]
         self._sessions_by_label = dict(zip(labels, sessions.tolist()))
         with self._session_guard:
             self.session_select.options = labels
@@ -1639,7 +2055,62 @@ class BehaviorGUI:
         self.on_session_selected()
 
     def on_session_selected(self):
+        self.update_instantaneous_label()
+        self.update_training_log()
         self._notify_tabs("on_session_changed")
+
+    def update_instantaneous_label(self):
+        """Show whether each selected session ran with the Instantaneous setting ON or OFF
+        (per block, when a session mixes both), from Block.feedback_type."""
+        subject_id = self.subject_select.value or None
+        sessions = self.get_selected_sessions()
+        if subject_id is None or not sessions:
+            self.instantaneous.object = ""
+            return
+        try:
+            described = [(s, offline_data.describe_instantaneous(
+                offline_data.session_block_feedback_types(self.experiment, subject_id, s))) for s in sessions]
+        except Exception:
+            self.instantaneous.object = "**Instantaneous:** unknown"
+            return
+        if len(described) == 1:
+            self.instantaneous.object = f"**Instantaneous:** {described[0][1]}"
+        else:
+            self.instantaneous.object = "**Instantaneous:**  \n" + "  \n".join(f"s{s}: {d}" for s, d in described)
+
+    def update_training_log(self):
+        subject_id = self.subject_select.value or None
+        sessions = self.get_selected_sessions()
+        if subject_id is None or not sessions:
+            self.training_log.object = ""
+            return
+        try:
+            results = [(s, *offline_data.session_procedures_log(self.experiment, self.lab, subject_id, s))
+                       for s in sessions]
+        except Exception as exc:
+            self.training_log.object = f"*Training log unavailable: {exc}*"
+            return
+        parts = []
+        for session, session_date, entries, source in results:
+            head = f"**Session {session} ({session_date})**"
+            if source == "datajoint":
+                head += (" *- sheet CSV not reachable, DataJoint log only (no training type / rig / preset / "
+                         "behavior notes)*")
+            parts.append(head)
+            if not entries:
+                parts.append("*no training-log entry for this date*")
+            for e in entries:
+                # live lookup in the Telekinesis presets folder; a downloaded session keeps the
+                # match saved at download time when that folder isn't on this computer
+                try:
+                    match = offline_data.preset_instantaneous(e["preset"])
+                except Exception:
+                    match = None
+                if match is not None or "preset_match" not in e:
+                    e["preset_match"] = match
+                # a fenced block keeps the column layout and stops sheet text being read as markdown
+                parts.append("```\n" + offline_data.format_training_entry(e) + "\n```")
+        self.training_log.object = "\n\n".join(parts)
 
     def _notify_tabs(self, hook_name):
         for tab in self._tabs:
@@ -1653,7 +2124,7 @@ class BehaviorGUI:
 
     def get_selected_subject_session(self):
         """Subject + the "primary" (first) selected session, for tabs that only need one -
-        Water Restriction / Water Status use just the subject, and the
+        Subject Trend / Water Restriction / Water Status use just the subject, and the
         shared sample-interval hint falls back to this when Block Detail has no block picked."""
         subject_id = self.subject_select.value or None
         sessions = self.get_selected_sessions()
@@ -1672,7 +2143,9 @@ class BehaviorGUI:
         self.status.object = "Ready."
 
     def report_error(self, exc):
-        traceback.print_exc()
+        # print_exc() would print nothing useful for errors reported outside an except block
+        # (e.g. from the render queue); the traceback travels on the exception object itself
+        traceback.print_exception(exc)
         pn.state.notifications.error(str(exc), duration=0)
 
 
