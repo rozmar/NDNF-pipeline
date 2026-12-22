@@ -29,6 +29,24 @@ _LUT_ROW_ACTION_SWITCH = datetime(2026, 9, 10, 14, 8, 20, tzinfo=ZoneInfo('UTC')
 _LUT_ROW_ACTION_OVERRIDES = {}
 
 
+def _recording_end_time(data_dict, loadcell_t, trial_start_time):
+    """End of a recording (raw Harp time): its EndExperiment / EndSessionTime software event,
+    else its last load cell sample. Used as the end of the recording's last trial.
+
+    This used to be the last reward (v2/v3) or last TrialOutcome (v1), which for a last trial
+    without a reward - the usual case when the session is stopped mid-trial - lies in an
+    earlier trial: the trial then ended before it started, got no video frames, and the rest
+    of the recording belonged to no trial.
+    """
+    for name in ('EndExperiment', 'EndSessionTime'):
+        events = data_dict.get(name) or []
+        if events and events[-1]['timestamp'] > trial_start_time:
+            return events[-1]['timestamp']
+    if len(loadcell_t) and loadcell_t[-1] > trial_start_time:
+        return float(loadcell_t[-1])
+    return trial_start_time
+
+
 def _lut_row_action(session_folder, folder_datetime, forcemap_im):
     if forcemap_im.ndim < 2 or forcemap_im.shape[1] == 1:
         return 0
@@ -810,16 +828,12 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                         session_zero_time = data_dict['Trial'][0]['timestamp']
                     trial_start_time = data_dict['Trial'][trial_i]['timestamp']
 
-                    if data_version == 'v1':
-                        if trial_i == len(data_dict['Trial'])-1: #use this only for the last trial
-                            trial_end_time = data_dict['TrialOutcome'][-1]['timestamp']
-                        else:
-                            trial_end_time = data_dict['Trial'][trial_i+1]['timestamp']
-                    elif data_version in ['v2','v3']:
-                        if trial_i == len(data_dict['Trial'])-1: #use this only for the last trial
-                            trial_end_time = data_dict[reward_string][-1]['timestamp']
-                        else:
-                            trial_end_time = data_dict['Trial'][trial_i+1]['timestamp']
+                    if trial_i == len(data_dict['Trial'])-1:
+                        # the last trial of a recording lasts until the recording stops, so the
+                        # trials tile the whole recording (e.g. all video frames get a trial)
+                        trial_end_time = _recording_end_time(data_dict, loadcell_t, trial_start_time)
+                    else:
+                        trial_end_time = data_dict['Trial'][trial_i+1]['timestamp']
                     if current_block_has_cue:
                         #go_cue_time = data_dict['ResponsePeriod'][trial_i]['timestamp']
                         go_cue_timestamps_now = go_cue_timestamps[go_cue_timestamps>trial_start_time]
