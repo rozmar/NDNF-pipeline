@@ -17,8 +17,8 @@ Where the predictions go
 of its sha1 (e.g. ``epoch-299-step-1200-best_1a2b3c4d``). If the model is trained further, its
 checkpoint changes and the new predictions go to a new version folder; old ones are kept.
 
-`pose_root` is ``dj.config['path.pose_data']`` if set, else ``ProcessedData/LightningPose``
-next to ``dj.config['path.raw_data']`` (i.e. /mnt/cs16/ProcessedData/LightningPose).
+`pose_root` is ``<dj.config['path.processed_data']>/LightningPose``
+(e.g. /mnt/cs16/ProcessedData/LightningPose).
 
 Order: sessions sorted by date, newest first, across all subjects; within a session every
 requested camera and file. Files that already have a complete prediction for this model
@@ -27,12 +27,12 @@ next to the output marks a file being predicted, so several GPUs / machines can 
 
 Usage (pipeline environment; Lightning Pose itself runs from its own conda environment)
 --------------------------------------------------------------------------------------
-    python -m ndnf_pipeline.pose_predict \
-        --dj-config /home/rozsam/Secrets/dj_local_conf_NDNF_behavior_HUN-REN_cloud.json \
-        --model-dir ~/LPProjects/test_marton_mm/models/mightymouse_ndnf
+    python tools/pose_predict.py --model-dir ~/LPProjects/test_marton_mm/models/mightymouse_ndnf
+    (the DataJoint config comes from local_config.json, see ndnf_pipeline.utils.local_config;
+    --dj-config overrides it)
 
-    # or from Python, after dj.conn():
-    from ndnf_pipeline.pose_predict import predict_sessions
+    # or from Python (run from the repository root), after connecting:
+    from tools.pose_predict import predict_sessions
     predict_sessions('~/LPProjects/test_marton_mm/models/mightymouse_ndnf', max_files=2)
 
 Speed: about 100 frames/s on an A10 for a ViT-B model at bf16 (the GPU is the limit).
@@ -54,36 +54,22 @@ from pathlib import Path
 import datajoint as dj
 import yaml
 
+from ndnf_pipeline.utils.pose_paths import VIDEO_KEY, output_stem, pose_root
+
 DEFAULT_LITPOSE = os.path.expanduser('~/miniforge3/envs/litpose/bin/litpose')
 DEFAULT_DEVICES = ('FrontCamera', 'SideCamera')
 DEFAULT_RESTRICTION = 'subject_id not like "human%%"'
 FRAME_TOLERANCE = 2  # allowed difference between predicted rows and VideoFile.n_frames
-VIDEO_KEY = ('subject_id', 'session', 'rig', 'device', 'video_file_idx')
 
 
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 
-def pose_root():
-    """Root folder of all pose predictions."""
-    root = dj.config.get('path.pose_data')
-    if root:
-        return os.path.expanduser(root)
-    raw = dj.config['path.raw_data'].rstrip('/\\')
-    return os.path.join(os.path.dirname(raw), 'ProcessedData', 'LightningPose')
-
-
 def raw_video_path(file_path):
     """Absolute path of a VideoFile.file_path (Windows separators and case tolerated)."""
     from ndnf_pipeline.plot.videography_plots import _resolve_case_insensitive
     return _resolve_case_insensitive(dj.config['path.raw_data'], file_path.replace('\\', '/'))
-
-
-def output_stem(version_dir, file_path):
-    """Output path without extension: the raw path of the video under the version folder."""
-    rel = os.path.splitext(file_path.replace('\\', '/'))[0]
-    return os.path.join(version_dir, rel)
 
 
 # ---------------------------------------------------------------------------
@@ -366,12 +352,12 @@ def predict_sessions(model_dir, model_name=None, devices=DEFAULT_DEVICES, restri
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--dj-config', required=True, help='DataJoint config json')
+    ap.add_argument('--dj-config', help='DataJoint config json (default: the one in local_config.json)')
     ap.add_argument('--model-dir', required=True, help='Lightning Pose model directory')
     ap.add_argument('--model-name', help='name of the model folder (default: model dir name)')
     ap.add_argument('--devices', nargs='+', default=list(DEFAULT_DEVICES))
     ap.add_argument('--subjects', nargs='+', help='only these subject_ids')
-    ap.add_argument('--root', help='pose root folder (default: dj.config path.pose_data or /mnt/cs16/ProcessedData/LightningPose)')
+    ap.add_argument('--root', help='pose root folder (default: <dj.config path.processed_data>/LightningPose)')
     ap.add_argument('--litpose', default=DEFAULT_LITPOSE, help='litpose executable')
     ap.add_argument('--precision', default='bf16', choices=['bf16', 'fp16', 'fp32'])
     ap.add_argument('--batch-size', type=int, default=16)
@@ -382,8 +368,12 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
-    dj.config.load(args.dj_config)
-    dj.conn()
+    if args.dj_config:
+        dj.config.load(args.dj_config)
+        dj.conn()
+    else:
+        from ndnf_pipeline.utils.local_config import connect
+        connect()
     restriction = DEFAULT_RESTRICTION
     if args.subjects:
         restriction = [{'subject_id': s} for s in args.subjects]
