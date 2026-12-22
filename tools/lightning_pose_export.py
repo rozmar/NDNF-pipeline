@@ -26,6 +26,24 @@ Usage
     clips = select_lp_clips(cameras=['FrontCamera', 'SideCamera'], n_action_per_session=3,
                             n_random_per_session=1, clip_s=10.0)
     extract_lp_clips(clips, '/path/to/lp_project/videos')
+
+
+    # or you can manually populate TrialSubmovements for the specific session before selecting clips
+    behavior_analysis.TrialSubmovements.populate(
+        {'subject_id': 'M025',
+        'session':8},
+        display_progress=True, 
+        suppress_errors=True)  # the activity score needs this
+    #this is how it selects the video.. but this might be an overkill
+    from tools.lightning_pose_export import select_lp_clips, extract_lp_clips
+    #%%
+    clips = select_lp_clips(cameras=['FrontCamera', 'SideCamera'],
+                            restriction={'subject_id': 'M025', 'session': 8},            # e.g. {'subject_id': 'M034'}
+                            clip_s=10.0, n_action_per_session=3, n_random_per_session=1)
+    clips.sort_values('score')
+    #%%                     # look at what it picked before writing anything
+    manifest = extract_lp_clips(clips, '/home/rozsam/temp/LP_Videos')
+    #before that you need to populate TrialSubmovements
 """
 import os
 import subprocess
