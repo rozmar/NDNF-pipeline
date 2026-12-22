@@ -1,6 +1,6 @@
 """Keypoint tracking (Lightning Pose) of the behavior videos, stored per trial.
 
-The predictions themselves are files written by ndnf_pipeline.pose_predict (one csv per video
+The predictions themselves are files written by tools/pose_predict.py (one csv per video
 file and model state, all keypoints, every frame); they are the source of truth, and these
 tables can be dropped and populated again from them at any time.
 
@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 
 from ndnf_pipeline import videography
-from ndnf_pipeline.pose_predict import VIDEO_KEY, output_stem, pose_root
+from ndnf_pipeline.utils.pose_paths import VIDEO_KEY, output_stem, pose_root
 from ndnf_pipeline.utils.pipeline_tools import get_schema_name
 
 schema = dj.schema(get_schema_name('videography_tracking'), locals())

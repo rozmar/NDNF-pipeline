@@ -7,12 +7,12 @@ Run it after ingest_behavior_sessions (which ingests the video files and their f
 
   1. thermal cameras (aligned to the SessionTrial trials)
   2. videography.TrialVideo: which frames of which file belong to each trial
-  3. pose tracking (videography_tracking), from the prediction files of pose_predict:
+  3. pose tracking (videography_tracking), from the prediction files of tools/pose_predict.py:
      register new model folders, drop entries whose csv or trials changed, index the newly
      predicted files, and ingest the traces of the keypoints that pass the ingest rule
 
 The pose predictions themselves (GPU, runs for days) are made separately by
-ndnf_pipeline.pose_predict; this only ingests whatever has been predicted so far.
+tools/pose_predict.py; this only ingests whatever has been predicted so far.
 """
 from ndnf_pipeline import videography, videography_tracking
 from ndnf_pipeline.ingest.ingest_thermal import ingest_thermal_cameras
