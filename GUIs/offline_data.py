@@ -1,6 +1,6 @@
 """Downloading sessions to local disk, so the behavior GUI browses them without the network.
 
-A download folder (picked by the user, remembered in gui_config.json under "download_dirs")
+A download folder (picked by the user, remembered in local_config.json under "download_dirs")
 holds:
 - queries/: the result of every database query the GUI makes when showing a session, saved
   by dj_connection.QueryCache.recording() and served from there afterwards (no round trip).
@@ -161,7 +161,7 @@ _presets_cache = {"key": None, "presets": {}}  # key = (dir, newest mtime, file 
 
 
 def presets_dir():
-    """The Telekinesis task GUI's presets folder (gui_config.json "presets_dir" overrides)."""
+    """The Telekinesis task GUI's presets folder (local_config.json "presets_dir" overrides)."""
     return Path(dj_connection.load_gui_config().get("presets_dir") or PRESETS_DIR_DEFAULT)
 
 

@@ -19,8 +19,9 @@ google_creds.json
 *.key
 *.csv
 
-# GUI config: remembers a machine-local dj_local_conf.json path, not portable
+# old GUI config (now in local_config.json, see ndnf_pipeline/utils/local_config.py)
 GUIs/gui_config.json
+GUIs/gui_config.json.migrated
 
 # IDE
 .vscode/
@@ -34,3 +35,8 @@ Thumbs.db
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
+
+# machine-specific settings of the scripts and the GUIs (DataJoint config path, ...):
+# see ndnf_pipeline/utils/local_config.py
+local_config.json
+local_config.json.tmp

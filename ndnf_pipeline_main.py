@@ -1,8 +1,8 @@
 # this script downloads metadata, ingests data
-#%% 1: connect to datajoint using the local config file
-import datajoint as dj
-dj.config.load("/home/rozsam/Secrets/dj_local_conf_NDNF_behavior_HUN-REN_cloud.json")
-dj.conn()
+#%% 1: connect to datajoint, with this machine's config file (asked for on the first run and
+#    remembered in local_config.json; to change it: python -m ndnf_pipeline.utils.local_config)
+from ndnf_pipeline.utils.local_config import connect
+dj = connect()
 #%% 2: update metadata from google drive
 from ndnf_pipeline.utils.google_notebook import update_metadata
 for metadata_spreadsheet in dj.config['metadata.spreadsheet_names']:

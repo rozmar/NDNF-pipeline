@@ -1,7 +1,7 @@
 """Tkinter GUI for browsing NDNF behavior pipeline data.
 
 Connects to the DataJoint server (credentials come from a dj_local_conf.json
-whose path is remembered in gui_config.json, see gui_config.example.json),
+whose path is remembered in local_config.json at the repository root),
 then lets you pick a subject and session and view plots for it across tabs.
 
 Run with:  python GUIs/behavior_gui.py

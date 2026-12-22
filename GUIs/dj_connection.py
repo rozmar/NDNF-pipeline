@@ -1,11 +1,11 @@
 """DataJoint connection handling for the GUIs.
 
-Stores the path to the user's real dj_local_conf.json (the file with database
-credentials, e.g. dj_local_conf_NDNF_behavior_KOKI.json) in gui_config.json,
-next to this file. gui_config.json is git-ignored since the path is
-machine/user specific; gui_config.example.json documents the format.
+The GUI settings - among them the path to the user's real dj_local_conf.json (the file with
+database credentials, e.g. dj_local_conf_NDNF_behavior_KOKI.json) - live in local_config.json
+at the root of the repository, the same machine-specific (git-ignored) file the scripts use
+(see ndnf_pipeline/utils/local_config.py, which also moves an old GUIs/gui_config.json there).
 
-Optional gui_config.json keys tuning the query cache (see QueryCache):
+Optional local_config.json keys tuning the query cache (see QueryCache):
 query_cache_mb, query_cache_ttl_min, query_cache_disk_mb (0 = no disk cache),
 query_cache_dir.
 """
@@ -15,13 +15,17 @@ import json
 import os
 import pickle
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 
 GUI_DIR = Path(__file__).resolve().parent
-GUI_CONFIG_PATH = GUI_DIR / "gui_config.json"
+sys.path.insert(0, str(GUI_DIR.parent))  # the repository root, for ndnf_pipeline
+from ndnf_pipeline.utils import local_config  # noqa: E402
+
+GUI_CONFIG_PATH = local_config.LOCAL_CONFIG_PATH
 
 QUERY_CACHE_MB_DEFAULT = 2048
 QUERY_CACHE_TTL_MIN_DEFAULT = 30
@@ -30,15 +34,11 @@ QUERY_CACHE_DIR_DEFAULT = str(Path.home() / ".cache" / "ndnf_pipeline" / "query_
 
 
 def load_gui_config():
-    if GUI_CONFIG_PATH.exists():
-        with open(GUI_CONFIG_PATH, "r") as f:
-            return json.load(f)
-    return {}
+    return local_config.load_local_config()
 
 
 def save_gui_config(config):
-    with open(GUI_CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2)
+    local_config.save_local_config(config)
 
 
 def get_dj_config_path():
@@ -46,9 +46,7 @@ def get_dj_config_path():
 
 
 def set_dj_config_path(path):
-    config = load_gui_config()
-    config["dj_config_path"] = str(path)
-    save_gui_config(config)
+    local_config.set_dj_config_path(path)
 
 
 def connect(dj_config_path):

@@ -5,7 +5,7 @@ Server / code-server session, where there is no local X display for Tkinter
 to draw a native window into. This runs a small local web server instead,
 and is viewed in a browser tab through VS Code's automatic port forwarding.
 
-Same DataJoint config handling as behavior_gui.py (gui_config.json next to
+Same DataJoint config handling as behavior_gui.py (local_config.json at the repository root,
 this file remembers the path to your dj_local_conf*.json), and the same
 underlying plotting code (ndnf_pipeline.plot.behavior_plots /
 videography_plots) - only the widget layer changed.
