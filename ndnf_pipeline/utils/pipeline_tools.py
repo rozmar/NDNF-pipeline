@@ -7,7 +7,7 @@ import datajoint as dj
 
 
 def get_schema_name(name):
-    if name in ['lab','experiment','analysis_log','behavior_analysis','videography','environment']:
+    if name in ['lab','experiment','analysis_log','behavior_analysis','videography','environment','videography_tracking']:
         return 'pipeline_'+name
     elif dj.config['project'] == 'foraging':
         return 'group_shared_foraging-'+name
