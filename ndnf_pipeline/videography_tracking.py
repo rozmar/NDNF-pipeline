@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 
 from ndnf_pipeline import videography
-from ndnf_pipeline.utils.pose_paths import VIDEO_KEY, output_stem, pose_root
+from ndnf_pipeline.utils.pose_paths import output_stem, pose_root
 from ndnf_pipeline.utils.pipeline_tools import get_schema_name
 
 schema = dj.schema(get_schema_name('videography_tracking'), locals())
@@ -168,10 +168,16 @@ class PoseEstimation(dj.Imported):
     @property
     def key_source(self):
         """Video files with a complete prediction of a registered model, once TrialVideo exists."""
+        # matched by the raw path of the video, not by the session number in the sidecar: session
+        # numbers are assigned at ingest and can differ after the database is repopulated
+        files = {}
+        for row in videography.VideoFile.proj('file_path').fetch(as_dict=True):
+            files.setdefault(row.pop('file_path').replace('\\', '/'), []).append(row)
         keys = []
         for model in PoseModel.fetch('KEY', 'pose_dir', as_dict=True):
             pose_dir = model.pop('pose_dir')
-            keys += [{**{k: s[k] for k in VIDEO_KEY}, **model} for s in _completed_sidecars(pose_dir)]
+            keys += [{**video, **model} for s in _completed_sidecars(pose_dir)
+                     for video in files.get(s['file_path'].replace('\\', '/'), [])]
         if not keys:
             return (videography.VideoFile * PoseModel).proj() & 'FALSE'
         with_trials = videography.VideoFile & (videography.VideoRecording & videography.TrialVideo)
