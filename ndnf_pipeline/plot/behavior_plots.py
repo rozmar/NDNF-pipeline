@@ -504,10 +504,10 @@ def plot_block_force_figure(subject_id, session, block,
     # --- lickport position vs. time, shares its x axis with the force-vs-time panel below ---
     ax_force_time = fig.add_subplot(gs[3, :])
     ax_lickport = fig.add_subplot(gs[2, :], sharex=ax_force_time)
-    lickport_query = (experiment.TrialRewardPortPosition() * experiment.BehaviorTrial() * experiment.Block()
+    lickport_query = (experiment.TrialRewardPortCommand() * experiment.BehaviorTrial() * experiment.Block()
                        * experiment.SessionTrial() & key)
     lp_trials, lp_trial_starts, lp_times, lp_values = _keep_trials(trials, *lickport_query.fetch(
-        'trial', 'trial_start_time', 'reward_port_position_time', 'reward_port_position_values', order_by='trial'))
+        'trial', 'trial_start_time', 'reward_port_command_time', 'reward_port_command_values', order_by='trial'))
     lickport_carry = None  # last known lickport position, carried across the trial-to-trial gap
     for trial, trial_start, lp_time, lp_val in zip(lp_trials, np.asarray(lp_trial_starts, float), lp_times, lp_values):
         trial = int(trial)
@@ -541,7 +541,7 @@ def plot_block_force_figure(subject_id, session, block,
         tick_height = 0.08 * (y1 - y0)
         ax_lickport.eventplot(lick_abs_times, orientation='horizontal', lineoffsets=y1 - tick_height / 2,
                                linelengths=tick_height, colors='black')
-    ax_lickport.set_ylabel('lickport pos (mm)')
+    ax_lickport.set_ylabel('lickport command (mm)')
     plt.setp(ax_lickport.get_xticklabels(), visible=False)  # x axis is shared with the panel below
 
     # --- the same (baseline-corrected, axis-remapped) LR/PA traces used above, plotted against
@@ -563,7 +563,7 @@ def plot_block_force_figure(subject_id, session, block,
     ax_force_time.legend(handles=[
         Line2D([0], [0], color='tab:blue', label='Left - Right'),
         Line2D([0], [0], color='tab:orange', label='Posterior - Anterior'),
-        Line2D([0], [0], color='tab:purple', label='lickport pos'),
+        Line2D([0], [0], color='tab:purple', label='lickport command'),
         Line2D([0], [0], color='black', marker='|', linestyle='None', markersize=8, label='licks'),
         Patch(color='gray', alpha=0.3, label='quiescence'),
         Patch(color='gold', alpha=0.3, label='response'),
@@ -763,10 +763,10 @@ def plot_session_force_figure(subject_id, session,
         trial_ends_l.extend(np.asarray(b_trial_ends, float))
         force_times.extend(b_times)
 
-        lickport_query = (experiment.TrialRewardPortPosition() * experiment.BehaviorTrial() * experiment.Block()
+        lickport_query = (experiment.TrialRewardPortCommand() * experiment.BehaviorTrial() * experiment.Block()
                            * experiment.SessionTrial() & bkey)
         b_lp_trials, b_lp_trial_starts, b_lp_times, b_lp_values = _keep_trials(trials, *lickport_query.fetch(
-            'trial', 'trial_start_time', 'reward_port_position_time', 'reward_port_position_values', order_by='trial'))
+            'trial', 'trial_start_time', 'reward_port_command_time', 'reward_port_command_values', order_by='trial'))
         lp_trials.extend(int(t) for t in b_lp_trials)
         lp_trial_starts.extend(np.asarray(b_lp_trial_starts, float))
         lp_times.extend(b_lp_times)
@@ -851,7 +851,7 @@ def plot_session_force_figure(subject_id, session,
         tick_height = 0.08 * (y1 - y0)
         ax_lickport.eventplot(lick_abs_times, orientation='horizontal', lineoffsets=y1 - tick_height / 2,
                                linelengths=tick_height, colors='black')
-    ax_lickport.set_ylabel('lickport pos (mm)')
+    ax_lickport.set_ylabel('lickport command (mm)')
     plt.setp(ax_lickport.get_xticklabels(), visible=False)  # x axis is shared with the panel below
 
     for trial, trial_start, trial_end, f_time, lr, pa in zip(
@@ -869,7 +869,7 @@ def plot_session_force_figure(subject_id, session,
     ax_force_time.legend(handles=[
         Line2D([0], [0], color='tab:blue', label='Left - Right'),
         Line2D([0], [0], color='tab:orange', label='Posterior - Anterior'),
-        Line2D([0], [0], color='tab:purple', label='lickport pos'),
+        Line2D([0], [0], color='tab:purple', label='lickport command'),
         Line2D([0], [0], color='black', marker='|', linestyle='None', markersize=8, label='licks'),
         Patch(color='gray', alpha=0.3, label='quiescence'),
         Patch(color='gold', alpha=0.3, label='response'),

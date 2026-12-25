@@ -328,8 +328,8 @@ def load_trial_video_data(subject_id, session, block, trial_start, trial_end, ca
         # for the response period -- so hold the last known value (carried over from the previous
         # trial if this trial hasn't logged anything yet) until that first real sample, rather than
         # letting a plain connecting line ramp gradually across the silent gap
-        lp_t, lp_pos = (experiment.TrialRewardPortPosition() & key & {'trial': trial}
-                        ).fetch1('reward_port_position_time', 'reward_port_position_values')
+        lp_t, lp_pos = (experiment.TrialRewardPortCommand() & key & {'trial': trial}
+                        ).fetch1('reward_port_command_time', 'reward_port_command_values')
         lp_t = np.asarray(lp_t, float)
         lp_pos = np.asarray(lp_pos, float)
         if len(lp_t):
