@@ -80,6 +80,7 @@ Create a `dj_local_conf.json` file with your database credentials:
                                   "NDNF experimenters",
                                   "NDNF procedures",
                                   "NDNF behavior notes"],
+    "ogr.url": "address-of-the-KOKI-animal-database-api",
     "ogr.token": "token-of-the-KOKI-animal-database",
     "path.metadata": "path-to-metadta",
     "path.raw_data": "path-to-raw-data",

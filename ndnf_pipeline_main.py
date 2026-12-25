@@ -12,7 +12,7 @@ for metadata_spreadsheet in dj.config['metadata.spreadsheet_names']:
 # check the metadata sheets for logging errors: printed as warnings, and written to
 # metadata_check/metadata_errors.html - fix them in the google sheets
 from ndnf_pipeline.utils.metadata_check import run_check
-ogr_answers = run_check(dj.config['path.metadata'], dj.config.get('ogr.token'))
+ogr_answers = run_check(dj.config)
 #%% 3: ingest metadata, behavior sessions
 from ndnf_pipeline.ingest.ingest_metadata import ingest_metadata
 from ndnf_pipeline.ingest.ingest_behavior import ingest_behavior_sessions

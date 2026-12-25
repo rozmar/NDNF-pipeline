@@ -43,7 +43,7 @@ def _print_error(message):
 def ingest_metadata(dj, ogr_answers=None):
     """ogr_answers: from metadata_check.run_check; the check is run here if they are not given."""
     if ogr_answers is None:
-        ogr_answers = metadata_check.run_check(dj.config['path.metadata'], dj.config.get('ogr.token'))
+        ogr_answers = metadata_check.run_check(dj.config)
     ingest_experimenters(dj)
     ingest_rigs(dj)
     ingest_devices_and_calibrations(dj)
@@ -300,7 +300,7 @@ def ingest_surgeries(dj, ogr_answers=None):
     """ogr_answers: from metadata_check.fetch_ogr_answers (asked here if not given). Birth date, sex, animal ID and mouse
     lines come from there; from the csv for animals OGR has no answer for."""
     if ogr_answers is None:
-        ogr_answers, _ = metadata_check.fetch_ogr_answers(dj.config['path.metadata'], dj.config.get('ogr.token'))
+        ogr_answers, _ = metadata_check.fetch_ogr_answers(dj.config)
     print('adding surgeries and stuff')
     df_surgery = pd.read_csv(dj.config['path.metadata']+'NDNF procedures_Surgeries.csv')
     df_surgery = df_surgery[1:] # skip explanation row
