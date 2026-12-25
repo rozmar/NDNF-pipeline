@@ -243,8 +243,19 @@ class TrialForceTrace(dj.Manual):
         force_trace_value: longblob  # (g)
         """
 @schema
+class TrialRewardPortCommand(dj.Manual):
+    definition = """
+    # lickport position the rig asked for; the motor follows it at up to ~25 mm/s
+    -> BehaviorTrial 
+    ---
+    reward_port_command_time: longblob  # (s) from trial start
+    reward_port_command_values: longblob  # (mm); motor off (humans): feedback on the monitor, 0 start - 1 target
+    """
+
+@schema
 class TrialRewardPortPosition(dj.Manual):
     definition = """
+    # lickport position from the steps the motor driver made (10 Hz, no encoder); no rows if the motor was off
     -> BehaviorTrial 
     ---
     reward_port_position_time: longblob  # (s) from trial start
