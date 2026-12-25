@@ -75,12 +75,15 @@ Create a `dj_local_conf.json` file with your database credentials:
     "custom": {
         "database.prefix": "pipeline_"
         },
-    "metadata.spreadsheet_names":["NDNF viruses plasmids",
+     "metadata.spreadsheet_names":["NDNF viruses plasmids",
                                   "NDNF animals",
                                   "NDNF experimenters",
                                   "NDNF procedures",
-                                  "NDNF sensor locations"],
-    "path.metadata": "path-to-metadata",
+                                  "NDNF behavior notes"],
+    "ogr.token": "token-of-the-KOKI-animal-database",
+    "path.metadata": "path-to-metadta",
+    "path.raw_data": "path-to-raw-data",
+    "path.processed_data": "path-to-processed-data",
     "path.google_creds_json": "path-to-credentials-json"
 }
 ```
