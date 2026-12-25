@@ -9,13 +9,17 @@ for metadata_spreadsheet in dj.config['metadata.spreadsheet_names']:
     update_metadata(metadata_spreadsheet, 
                     dj.config['path.metadata'], 
                     dj.config['path.google_creds_json'])
+# check the metadata sheets for logging errors: printed as warnings, and written to
+# metadata_check/metadata_errors.html - fix them in the google sheets
+from ndnf_pipeline.utils.metadata_check import run_check
+ogr_answers = run_check(dj.config['path.metadata'], dj.config.get('ogr.token'))
 #%% 3: ingest metadata, behavior sessions
 from ndnf_pipeline.ingest.ingest_metadata import ingest_metadata
 from ndnf_pipeline.ingest.ingest_behavior import ingest_behavior_sessions
 from ndnf_pipeline.ingest.ingest_videography import ingest_videography
 from ndnf_pipeline import behavior_analysis,videography
 #%%
-ingest_metadata(dj)    
+ingest_metadata(dj, ogr_answers)
 ingest_behavior_sessions(dj)
 ingest_videography(dj)  # thermal cameras, TrialVideo, pose tracking (whatever is predicted so far)
 #%%

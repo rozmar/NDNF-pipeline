@@ -5,6 +5,7 @@ import glob
 import pandas as pd
 #import ndnf_pipeline.lab as lab
 from .. import lab, environment
+from ..utils import metadata_check, ogr
 from datetime import datetime
 from datetime import timedelta
 import numpy as np
@@ -36,13 +37,19 @@ def _to_float_or_none(value):
         return None
     return float(value_str)
 
-def ingest_metadata(dj):
+def _print_error(message):
+    print('\033[91mERROR: {}\033[0m'.format(message))   # red
+
+def ingest_metadata(dj, ogr_answers=None):
+    """ogr_answers: from metadata_check.run_check; the check is run here if they are not given."""
+    if ogr_answers is None:
+        ogr_answers = metadata_check.run_check(dj.config['path.metadata'], dj.config.get('ogr.token'))
     ingest_experimenters(dj)
     ingest_rigs(dj)
     ingest_devices_and_calibrations(dj)
     ingest_viruses(dj)
     ingest_mouse_lines(dj)
-    ingest_surgeries(dj)
+    ingest_surgeries(dj, ogr_answers)
     ingest_death(dj)
     ingest_water_restriction(dj)
     ingest_environment(dj)
@@ -238,7 +245,62 @@ def ingest_mouse_lines(dj):
         except dj.errors.DuplicateError:
             pass
 #
-def ingest_surgeries(dj):
+def _use_ogr_data(subjectdata, lineage_list, animal):
+    """The subject and its lineage with the values of OGR (animal: ogr.parse_answer), reporting every
+    difference from the sheet."""
+    subject_id = subjectdata['subject_id']
+    sheet_dob = subjectdata['date_of_birth'] and metadata_check.parse_date(subjectdata['date_of_birth'])
+    for field, sheet_value in (('date_of_birth', sheet_dob), ('sex', subjectdata['sex'])):
+        if sheet_value != animal[field]:
+            _print_error('{} {}: {} in the sheet, {} in OGR - using OGR'.format(
+                subject_id, field, subjectdata[field], animal[field]))
+    subjectdata = {**subjectdata, 'date_of_birth': animal['date_of_birth'], 'sex': animal['sex'],
+                   'institutional_id': animal['id']}
+    if animal['unknown_lines'] or not animal['lines']:
+        _print_error('{}: OGR mouse line(s) {} not in MOUSE_LINES of ndnf_pipeline/utils/ogr.py - '
+                     'using the mouse lines of the sheet'.format(subject_id, animal['unknown_lines']))
+        return subjectdata, lineage_list, False
+    sheet_lines = {lineage['mouse_line'] for lineage in lineage_list}
+    if sheet_lines != set(animal['lines']):
+        _print_error('{} mouse lines: {} in the sheet, {} in OGR - using OGR'.format(
+            subject_id, sorted(sheet_lines), sorted(animal['lines'])))
+    lineage_list = [{'subject_id': subject_id, 'mouse_line': line, 'zygosity': zygosity}
+                    for line, zygosity in animal['lines'].items()]
+    return subjectdata, lineage_list, True
+
+def _correct_stored_subject(dj, subjectdata, lineage_list, lines_from_ogr):
+    """Bring a subject that is already in the database in line with OGR. Only called with OGR data, so
+    that ingesting from the csv while OGR is down never overwrites values that came from OGR."""
+    key = {'subject_id': subjectdata['subject_id']}
+    stored = (lab.Subject & key).fetch1()
+    changes = {field: subjectdata[field] for field in ('date_of_birth', 'sex', 'institutional_id')
+               if stored[field] != subjectdata[field]}
+    wrong_lines = []
+    if lines_from_ogr:
+        wanted = {lineage['mouse_line']: lineage['zygosity'] for lineage in lineage_list}
+        wrong_lines = [row for row in (lab.Subject.Lineage & key).fetch(as_dict=True)
+                       if wanted.get(row['mouse_line']) != row['zygosity']]
+    if not changes and not wrong_lines:
+        return
+    with dj.conn().transaction:   # the corrected lines are inserted here too: all or nothing
+        if changes:
+            lab.Subject.update1({**key, **changes})
+        for row in wrong_lines:
+            (lab.Subject.Lineage & {**key, 'mouse_line': row['mouse_line']}).delete_quick()
+        if wrong_lines:
+            lab.Subject.Lineage.insert(lineage_list, skip_duplicates=True)
+    for field, value in changes.items():
+        print('corrected {} {}: {} -> {}'.format(key['subject_id'], field, stored[field], value))
+    if wrong_lines:
+        print('corrected {} mouse lines: {} -> {}'.format(
+            key['subject_id'], ', '.join('{mouse_line} ({zygosity})'.format(**row) for row in wrong_lines),
+            ', '.join('{mouse_line} ({zygosity})'.format(**row) for row in lineage_list)))
+
+def ingest_surgeries(dj, ogr_answers=None):
+    """ogr_answers: from metadata_check.fetch_ogr_answers (asked here if not given). Birth date, sex, animal ID and mouse
+    lines come from there; from the csv for animals OGR has no answer for."""
+    if ogr_answers is None:
+        ogr_answers, _ = metadata_check.fetch_ogr_answers(dj.config['path.metadata'], dj.config.get('ogr.token'))
     print('adding surgeries and stuff')
     df_surgery = pd.read_csv(dj.config['path.metadata']+'NDNF procedures_Surgeries.csv')
     df_surgery = df_surgery[1:] # skip explanation row
@@ -259,11 +321,6 @@ def ingest_surgeries(dj):
                 'sex': item['sex'],
                 'user_name': item['Surgeon (1)'] if not pd.isna(item['Surgeon (1)']) else None,
                 }
-        missing_fields = [key for key, val in subjectdata.items() if key not in ('user_name', 'date_of_birth') and pd.isna(val)]
-        if missing_fields:
-            print('ERROR: animal {} is missing required field(s) {} in "NDNF procedures_Surgeries.csv" - '
-                  'skipping subject and its surgeries.'.format(item['Mouse ID'], missing_fields))
-            continue
         lineage_list = []
         genotypeidx = 1
         while 'genotype_'+str(genotypeidx) in item.keys():
@@ -275,10 +332,29 @@ def ingest_surgeries(dj):
                                     'mouse_line':genotype_val,
                                     'zygosity':'Unknown'} )
             genotypeidx += 1
+        answer = ogr_answers.get(str(item['animal#']).strip(), {})
+        lines_from_ogr = False
+        if 'data' in answer:
+            subjectdata, lineage_list, lines_from_ogr = _use_ogr_data(subjectdata, lineage_list, answer['data'])
+        elif 'error' in answer:
+            _print_error('{} ({}): {} - using the csv'.format(item['Mouse ID'], item['animal#'], answer['error']))
+        missing_fields = [key for key, val in subjectdata.items() if key not in ('user_name', 'date_of_birth') and pd.isna(val)]
+        if missing_fields:
+            print('ERROR: animal {} is missing required field(s) {} in "NDNF procedures_Surgeries.csv" - '
+                  'skipping subject and its surgeries.'.format(item['Mouse ID'], missing_fields))
+            continue
+        if lines_from_ogr:
+            for lineage in lineage_list:   # OGR knows a line that is not in "NDNF animals_Mouse lines.csv"
+                if len(lab.MouseLine() & {'mouse_line': lineage['mouse_line']}) == 0:
+                    _print_error('mouse line {} is not in "NDNF animals_Mouse lines.csv" - adding it from OGR'.format(
+                        lineage['mouse_line']))
+                    lab.MouseLine().insert1({'mouse_line': lineage['mouse_line'],
+                                             'line_description': 'added from OGR, not described in the sheet'})
         try:
             lab.Subject().insert1(subjectdata)
         except dj.errors.DuplicateError:
-            pass
+            if 'data' in answer:
+                _correct_stored_subject(dj, subjectdata, lineage_list, lines_from_ogr)
         for lineage in lineage_list:
             if len(lab.MouseLine() & {'mouse_line': lineage['mouse_line']}) == 0:
                 print('ERROR: mouse line "{}" (animal {}) is not registered in MouseLine - '
@@ -770,7 +846,7 @@ def ingest_death(dj):
         try:
             death_date = datetime.strptime(str(item['Death date']), '%Y/%m/%d').date()
         except (ValueError, TypeError):
-            print(f"Skipping invalid date format for animal {item['animal#']}: {item['Death date']}")
+            print(f"Skipping invalid date format for animal {item['Mouse ID']}: {item['Death date']}")
             continue
         
         death_cause_val = 'unknown'
@@ -785,7 +861,7 @@ def ingest_death(dj):
             death_cause_val = 'other' # fallback
 
         death_data = {
-            'subject_id': item['animal#'],
+            'subject_id': item['Mouse ID'],
             'death_date': death_date,
             'death_cause': death_cause_val,
             'death_reason': item['Death reason'] if not pd.isna(item['Death reason']) else 'unknown',
@@ -797,7 +873,7 @@ def ingest_death(dj):
         except dj.errors.DuplicateError:
             pass # already inserted
         except Exception as e:
-            print(f"Error inserting death info for animal {item['animal#']}: {e}")
+            print(f"Error inserting death info for animal {item['Mouse ID']}: {e}")
 
 
 def ingest_environment(dj):
