@@ -192,6 +192,83 @@ def _read_valve_openings(session_dir):
     open_s = np.where(in_effect >= 0, pulse_s[np.clip(in_effect, 0, None)], np.nan)
     return open_t, open_s, pulse_t, pulse_s
 
+def _spout_csv_times(t):
+    # times of the rows of SpoutPosition.csv. The rig writes a row every ~1 ms, but stamps it with
+    # the latest message of a 500 Hz Harp clock, so consecutive rows share a time stamp
+    # (Aind.Behavior.Telekinesis issue 46). Rows with the same stamp are spread evenly until the
+    # next stamp, at most 1 ms apart.
+    t = np.asarray(t, float).copy()
+    if len(t) == 0:
+        return t
+    first = np.flatnonzero(np.r_[True, np.diff(t) != 0])
+    stamps = t[first]
+    # in some recordings a single stamp at the turn of a second is off by 1 s (or 255 s), between
+    # two good ones: put it halfway between them
+    before, after = stamps[:-2], stamps[2:]
+    middle = (before + after) / 2
+    wrong = (after >= before) & (after - before < 0.1) & (np.abs(stamps[1:-1] - middle) > 0.1)
+    stamps[1:-1][wrong] = middle[wrong]
+    n_rows = np.diff(np.r_[first, len(t)])
+    t = np.maximum.accumulate(np.repeat(stamps, n_rows))
+    first = np.flatnonzero(np.r_[True, np.diff(t) > 0])
+    n_rows = np.diff(np.r_[first, len(t)])
+    gap = np.r_[np.diff(t[first]), 0.002]
+    step = np.minimum(gap / n_rows, 0.001)
+    return t + (np.arange(len(t)) - np.repeat(first, n_rows)) * np.repeat(step, n_rows)
+
+def _feedback_from_action(action_t, action, data_dict):
+    # feedback shown on the monitor when the motor is off (human sessions), 0: start, 1: target.
+    # Same calculation as the rig (ObserveResponse.bonsai), which logs only the momentary action:
+    # from go until the end of the response the action is integrated (speed feedback; trapezoids,
+    # never below the lower threshold) or taken as it is (position feedback), then scaled between
+    # the lower and the upper threshold. 0 outside of the response period.
+    feedback = np.zeros(len(action_t))
+    go_times = np.array([e['timestamp'] for e in data_dict.get('ResponsePeriod', [])])
+    end_times = np.array([e['timestamp'] for e in data_dict.get('IsValidTrial', [])])
+    trials = data_dict.get('Trial', [])
+    for trial, next_trial in zip(trials, trials[1:] + [None]):
+        trial_end = np.inf if next_trial is None else next_trial['timestamp']
+        go = go_times[(go_times > trial['timestamp']) & (go_times < trial_end)]
+        if len(go) == 0:
+            continue
+        end = end_times[(end_times > go[0]) & (end_times < trial_end)]
+        i0, i1 = np.searchsorted(action_t, [go[0], end[0] if len(end) else trial_end])
+        if i1 <= i0:
+            continue
+        settings = trial['data']['response_period']['action']
+        lower = settings['lower_action_threshold']['distribution_parameters']['value']
+        upper = settings['upper_action_threshold']['distribution_parameters']['value']
+        value = action[i0:i1]
+        if settings.get('action_type') != 'instantaneous':   # not saved before May 2026: integrated
+            steps = 0.5 * (value[1:] + value[:-1]) * np.diff(action_t[i0:i1])
+            total = np.r_[0, np.cumsum(steps)]
+            value = total + np.maximum.accumulate(np.maximum(lower - total, 0))   # floor at lower
+        feedback[i0:i1] = np.clip((value - lower) / (upper - lower), 0, 1)
+    return feedback
+
+def _read_motor_position(session_dir, rig_dict):
+    # lickport position in one raw folder, from the step counter of the Harp StepperDriver
+    # (register 90, AccumulatedSteps, logged at 10 Hz): the steps the driver has actually made,
+    # unlike SpoutPosition.csv, which is the commanded position. There is no encoder on the rigs.
+    # returns (times in the Harp clock of the SoftwareEvents, position in mm), or None if not logged
+    path = os.path.join(session_dir, 'behavior', 'StepperDriver.harp', 'StepperDriver_90.bin')
+    if not os.path.exists(path):
+        return None
+    steps = harp.read(path, keep_type=True)
+    if len(steps) == 0:   # empty register file (e.g. crashed recording)
+        return None
+    steps = steps[steps['MessageType'] == 'EVENT']
+    if len(steps) == 0:
+        return None
+    manipulator = rig_dict['manipulator']
+    calibration = manipulator['calibration']
+    calibration = calibration.get('input', calibration)
+    axis = manipulator.get('spout_axis') or 2   # not in the rig files before May 2026: always y1
+    full_step_mm = calibration['full_step_to_mm'][{1: 'x', 2: 'y1', 3: 'y2', 4: 'z'}[axis]]
+    resolution = next(a['microstep_resolution'] for a in calibration['axis_configuration'] if a['axis'] == axis)
+    mm_per_step = full_step_mm / (8 * 2 ** resolution)   # resolution 0, 1, 2, 3: 8, 16, 32, 64 microsteps
+    return steps.index.values, steps[axis - 1].values * mm_per_step
+
 def _valve_time_from_rig_calibration(rig_output_dict, reward_size):
     # what the rig software turns reward_amount into: (amount - offset) / slope ms, with the
     # water valve calibration of the rig file (used only when the Harp registers are missing)
@@ -503,6 +580,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
             forcetracedict_list = []
             forceaxis_dict_list = []
             trial_event_list = []
+            reward_command_dict_list = []
             reward_position_dict_list = []
 
             session_zero_time = None
@@ -623,17 +701,23 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 if valve_openings is None:
                     print('no valve registers in {}, reward durations come from the rig calibration'.format(session_dir))
                 loadcell_data = harp.read(os.path.join(session_dir,"behavior/LoadCells.harp/LoadCells_33.bin"))
+                motor_position = _read_motor_position(session_dir, rig_output_dict)
+                if motor_position is None:
+                    print('no motor step counter in {}, no TrialRewardPortPosition for its trials'.format(session_dir))
                 spout_csv = os.path.join(session_dir,'behavior/OperationControl/SpoutPosition.csv')
-                lickport_df = pd.read_csv(spout_csv)
+                lickport_df = pd.read_csv(spout_csv).dropna()   # the last row can be cut in half
                 if len(lickport_df) > 0:
-                    # motor active — use physical lickport position
-                    lickport_time     = lickport_df['Seconds'].values
+                    # motor active — commanded lickport position
+                    lickport_time     = _spout_csv_times(lickport_df['Seconds'].values)
                     lickport_position = lickport_df['Value'].values
                 else:
-                    # motor off — use projected action feedback (human sessions)
+                    # motor off (human sessions) — the feedback on the monitor is the command
+                    motor_position = None
                     action_df = pd.read_csv(os.path.join(session_dir,'behavior/OperationControl/CurrentActionVector.csv'))
-                    lickport_time     = action_df['Seconds'].values
-                    lickport_position = action_df[' input.Value.Action1.Value'].values
+                    # the 4th column is the projected action; its header is wrong in most files
+                    action_df = action_df.iloc[:, [0, 3]].dropna()
+                    lickport_time     = action_df.iloc[:, 0].values
+                    lickport_position = _feedback_from_action(lickport_time, action_df.iloc[:, 1].values, data_dict)
 
                 # --- video frame times ---
                 cameras = rig_output_dict.get('triggered_camera_controller', {}).get('cameras', {})
@@ -972,18 +1056,28 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
 
 
                     #%
-                    # get the lickport position and feed them to TrialRewardPortPosition
+                    # get the commanded lickport position and feed it to TrialRewardPortCommand
 
                     lickport_indices_needed = (lickport_time>=trial_start_time)&(lickport_time<trial_end_time)
                     lickport_now_t = lickport_time[lickport_indices_needed]-trial_start_time
                     lickport_now_pos = lickport_position[lickport_indices_needed]
-                    reward_position_dict = {'subject_id':subject_id,
+                    reward_command_dict = {'subject_id':subject_id,
                                         'session':session_dict['session'],
                                         'trial':trial_i+trials_so_far,
-                                        'reward_port_position_time': lickport_now_t,
-                                        'reward_port_position_values': lickport_now_pos,
+                                        'reward_port_command_time': lickport_now_t,
+                                        'reward_port_command_values': lickport_now_pos,
                                         }
-                    reward_position_dict_list.append(reward_position_dict)
+                    reward_command_dict_list.append(reward_command_dict)
+                    # and where the motor actually was, for TrialRewardPortPosition
+                    if motor_position is not None:
+                        motor_t, motor_mm = motor_position
+                        motor_needed = (motor_t>=trial_start_time)&(motor_t<trial_end_time)
+                        reward_position_dict_list.append({'subject_id':subject_id,
+                                        'session':session_dict['session'],
+                                        'trial':trial_i+trials_so_far,
+                                        'reward_port_position_time': motor_t[motor_needed]-trial_start_time,
+                                        'reward_port_position_values': motor_mm[motor_needed],
+                                        })
                     # and populate the schema
 
 
@@ -1012,6 +1106,7 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                 experiment.TrialForceTrace().insert(forcetracedict_list)
                 experiment.TrialForceTrace.TrialForceAxis().insert(forceaxis_dict_list)
                 experiment.TrialEvent().insert(trial_event_list)
+                experiment.TrialRewardPortCommand().insert(reward_command_dict_list)
                 experiment.TrialRewardPortPosition().insert(reward_position_dict_list)
                 if video_recording_cameras and session_zero_time is not None:
                     vr_dicts = [{'subject_id': subject_id, 'session': session_dict['session'],
