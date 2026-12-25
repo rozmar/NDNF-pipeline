@@ -40,3 +40,6 @@ Thumbs.db
 # see ndnf_pipeline/utils/local_config.py
 local_config.json
 local_config.json.tmp
+
+# reports of the errors in the metadata sheets (ndnf_pipeline/utils/metadata_check.py)
+metadata_check/
