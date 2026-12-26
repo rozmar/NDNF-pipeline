@@ -1007,13 +1007,16 @@ def ingest_behavior_sessions(dj, dry_run=False, only=None):
                         
 
                     for lick_time, lick_row in licks_now.iterrows():
+                        lick_length_now = lick_row['lick_length']
+                        if np.isnan(lick_length_now):  # recording stopped during the lick: ends with the trial
+                            lick_length_now = trial_end_time - lick_time
                         lick_dict = {'subject_id':subject_id,
                                     'session':session_dict['session'],
                                     'trial':trial_i+trials_so_far,
                                     'trial_event_type':'lick',
                                     'trial_event_id':trial_event_id,
                                     'trial_event_time': lick_time - trial_start_time,
-                                    'trial_event_duration': lick_row['lick_length'],
+                                    'trial_event_duration': lick_length_now,
                                     }
                         trial_event_id+=1
                         trial_event_list.append(lick_dict)
