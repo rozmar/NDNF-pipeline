@@ -85,9 +85,14 @@ Create a `dj_local_conf.json` file with your database credentials:
     "path.metadata": "path-to-metadta",
     "path.raw_data": "path-to-raw-data",
     "path.processed_data": "path-to-processed-data",
-    "path.google_creds_json": "path-to-credentials-json"
+    "path.google_creds_json": "path-to-credentials-json",
+    "populate.processes": 1
 }
 ```
+
+`populate.processes` is the number of processes this computer uses to populate the video, pose tracking and
+analysis tables. Leave it at 1 on the rigs; on a Linux machine with many cores 8 is a good start (on Windows
+and macOS it is always 1).
 
 Load the configuration in your code:
 
