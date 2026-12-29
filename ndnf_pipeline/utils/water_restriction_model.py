@@ -216,7 +216,10 @@ def water_status(meas, now=None, institute=None, max_hours=MAX_HOURS_WITHOUT_WAT
         })
     columns = ['epoch', 'subject_id', 'status', 'last weighing', 'last weight (% baseline)', 'last water',
                'last amount (g)', 'hours since water', 'routine (24 h)', 'deadline', 'hours to deadline']
-    return pd.DataFrame(rows, columns=columns).sort_values('hours to deadline').reset_index(drop=True)
+    status = pd.DataFrame(rows, columns=columns)
+    dates = ['last weighing', 'last water', 'routine (24 h)', 'deadline']
+    status = status.astype({c: 'datetime64[ns]' for c in dates})   # still dates when no mouse is on water restriction
+    return status.sort_values('hours to deadline').reset_index(drop=True)
 
 
 def flag_outliers(feat, intervals):

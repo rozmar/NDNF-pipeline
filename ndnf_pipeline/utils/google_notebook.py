@@ -111,7 +111,7 @@ def _pad_rows(rows, width):
     """
     return [row + [''] * (width - len(row)) for row in rows]
 
-def update_metadata(notebook_name, metadata_dir, google_creds_json):
+def update_metadata(notebook_name, metadata_dir, google_creds_json, sheets=None, max_retries=5, timeout=None):
     """
     Function to update metadata from a google spreadsheet notebooks.
 
@@ -123,18 +123,28 @@ def update_metadata(notebook_name, metadata_dir, google_creds_json):
     :param notebook_name: name of the google spreadsheet notebook
     :param metadata_dir: directory to store metadata files
     :param google_creds_json: path to the Google credentials JSON file
+    :param sheets: titles of the tabs to update (default: all of them)
+    :param max_retries: retries per request on transient Google API errors
+    :param timeout: seconds to wait for each request (default: no limit)
     """
     _, client = create_client(google_creds_json)
+    if timeout is not None:
+        client.set_timeout(timeout)
 
     # Open spreadsheet once and reuse
-    wb = _call_with_retry(client.open, notebook_name)
+    wb = _call_with_retry(client.open, notebook_name, max_retries=max_retries)
 
     # Get all sheet titles in one call, then fetch all data in one batch call
-    worksheets = _call_with_retry(wb.worksheets)
+    worksheets = _call_with_retry(wb.worksheets, max_retries=max_retries)
     sheet_titles = [ws.title for ws in worksheets]
+    if sheets is not None:
+        missing = [title for title in sheets if title not in sheet_titles]
+        if missing:
+            raise ValueError(f"no tab named {', '.join(missing)} in the '{notebook_name}' spreadsheet")
+        sheet_titles = list(sheets)
     ranges = [f"{title}!A1:OO10000" for title in sheet_titles]
     batch_result = _call_with_retry(
-        wb.values_batch_get, ranges, params={'majorDimension': 'ROWS'})
+        wb.values_batch_get, ranges, params={'majorDimension': 'ROWS'}, max_retries=max_retries)
 
     hashes_file_name = notebook_name.replace(' ', '_') + '_sheet_hashes.json'
     hashes_path = os.path.join(metadata_dir, hashes_file_name)

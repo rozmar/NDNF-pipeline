@@ -706,7 +706,20 @@ def _parse_wr_date(value):
 
 
 def ingest_water_restriction(dj):
+    """
+    Returns the rows that could not be ingested, as a list of messages: rows of a mouse or an
+    experimenter that is not in the database yet (they are added by ingest_surgeries /
+    ingest_experimenters), or without a weight / with an invalid number. The rest is ingested regardless.
+    """
     print('adding water restriction info')
+    problems = []
+
+    def skip(message):
+        _print_error(message)
+        problems.append(message)
+
+    known_subjects = set(lab.Subject().fetch('subject_id'))
+    known_people = set(lab.Person().fetch('user_name'))
     metadata_path = dj.config['path.metadata']
     df_surgery = pd.read_csv(metadata_path + 'NDNF procedures_Surgeries.csv')
     df_surgery = df_surgery[1:]  # skip explanation row
@@ -730,6 +743,9 @@ def ingest_water_restriction(dj):
             wr_start_weight = _to_float_or_none(item.get(cols['start weight']))
             if wr_start_weight is None:
                 print(f"Skipping WR epoch {epoch} for {subject_id}: no start weight")
+                continue
+            if subject_id not in known_subjects:
+                skip(f'{subject_id} is not in the database yet, skipping its water restriction epoch {epoch}')
                 continue
             wr_key = {'subject_id': subject_id, 'water_restriction_epoch_id': f'WR{epoch:02d}'}
             try:
@@ -788,10 +804,20 @@ def ingest_water_restriction(dj):
         water_restriction_epoch_id = max(matching)[1]
 
         experimenter = row['Experimenter']
-        weight = float(row['Weight (g)'])
-        water_given = _to_float_or_none(row['Water given (ml)']) or 0.0
-        water_earned = _to_float_or_none(row.get('Water earned during the task (ml)'))
-        weight_after_watering = _to_float_or_none(row['Final Weight (g)'])
+        if str(experimenter) not in known_people:
+            skip(f'Unknown experimenter "{experimenter}", skipping the log row of {subject_id} at {log_datetime}')
+            continue
+        try:
+            weight = _to_float_or_none(row['Weight (g)'])
+            water_given = _to_float_or_none(row['Water given (ml)']) or 0.0
+            water_earned = _to_float_or_none(row.get('Water earned during the task (ml)'))
+            weight_after_watering = _to_float_or_none(row['Final Weight (g)'])
+        except ValueError as exc:
+            skip(f'Invalid number ({exc}), skipping the log row of {subject_id} at {log_datetime}')
+            continue
+        if weight is None:
+            skip(f'No weight, skipping the log row of {subject_id} at {log_datetime}')
+            continue
         if weight_after_watering is None and (water_given or water_earned):
             # not weighed after watering: assume all water given + earned in the task was drunk
             weight_after_watering = round(weight + water_given + (water_earned or 0.0), 2)
@@ -814,6 +840,7 @@ def ingest_water_restriction(dj):
             lab.WaterRestriction.WaterRestrictionLog().insert1(log_dict)
         except dj.errors.DuplicateError:
             pass
+    return problems
 
 
 def _update_wr_log_if_changed(existing, log_dict):

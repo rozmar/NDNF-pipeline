@@ -764,7 +764,7 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=self.reload).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.sync).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True)
@@ -783,7 +783,7 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         self.after_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(controls, text="Show weight after watering", variable=self.after_var,
                         command=self.refresh).pack(side="left", padx=(12, 0))
-        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left", padx=(12, 0))
+        ttk.Button(controls, text="Refresh", command=self.sync).pack(side="left", padx=(12, 0))
         self.auto_refresh_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
         from ndnf_pipeline.utils.water_restriction_model import MODELS
@@ -809,7 +809,11 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
         else:
             self.refresh()
 
-    def reload(self):
+    def sync(self):
+        """Refresh / Reload data buttons: update the log from Google Drive, then reload and plot it."""
+        self.app.sync_metadata("water_restriction", lambda: self.reload(force=True))
+
+    def reload(self, force=False):
         if self.app.lab is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import load_measurements, load_behavior_days
@@ -829,11 +833,11 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
             self.meas, self.behavior, behavior_exc = result
             if behavior_exc is not None:
                 self.app.report_error(behavior_exc)
-            self.reload_mice()
+            self.reload_mice(force=force)
 
         self.app.run_bg(work, on_success, group="wr_reload")
 
-    def reload_mice(self):
+    def reload_mice(self, force=False):
         if self.meas is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import active_epochs
@@ -849,7 +853,7 @@ class WaterRestrictionTab(_SharedWRSelection, ttk.Frame):
             self.mouse_listbox.insert("end", e)
             if e in selected:
                 self.mouse_listbox.selection_set(i)
-        self.refresh()
+        self.refresh(force=force)
 
     def _select(self, all_):
         if all_:
@@ -948,7 +952,8 @@ class WaterStatusTab(ttk.Frame):
                                  width=8, state="readonly")
         institute.pack(side="left", padx=(4, 10))
         institute.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left")
+        ttk.Button(controls, text="Refresh", command=lambda: self.app.sync_metadata(
+            "water_restriction", lambda: self.refresh(force=True))).pack(side="left")
         self.auto_refresh_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
         self.summary_var = tk.StringVar(value="")
@@ -1030,7 +1035,8 @@ class WaterPlanTab(_SharedWRSelection, ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(all_=True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(all_=False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=self.refit).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=lambda: self.app.sync_metadata(
+            "water_restriction", self.refit)).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True, padx=5, pady=5)
@@ -1263,7 +1269,7 @@ class EnvironmentTab(ttk.Frame):
         button_row.pack(fill="x", pady=(5, 0))
         ttk.Button(button_row, text="All", command=lambda: self._select(True)).pack(side="left")
         ttk.Button(button_row, text="None", command=lambda: self._select(False)).pack(side="left", padx=(4, 0))
-        ttk.Button(left, text="Reload data", command=self.reload).pack(fill="x", pady=(5, 0))
+        ttk.Button(left, text="Reload data", command=self.sync).pack(fill="x", pady=(5, 0))
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True)
@@ -1287,7 +1293,7 @@ class EnvironmentTab(ttk.Frame):
         self.log_light_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(controls, text="Log light axis", variable=self.log_light_var,
                         command=self.refresh).pack(side="left", padx=(12, 0))
-        ttk.Button(controls, text="Refresh", command=lambda: self.refresh(force=True)).pack(side="left", padx=(12, 0))
+        ttk.Button(controls, text="Refresh", command=self.sync).pack(side="left", padx=(12, 0))
         self.auto_refresh_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Auto refresh", variable=self.auto_refresh_var).pack(side="left", padx=(6, 0))
         table_frame, self.tree = _scrolled_tree(right, height=4)
@@ -1299,7 +1305,11 @@ class EnvironmentTab(ttk.Frame):
         if self.readings is None:
             self.reload()
 
-    def reload(self):
+    def sync(self):
+        """Refresh / Reload data buttons: update the sensor data, then reload and plot it."""
+        self.app.sync_metadata("environment", lambda: self.reload(force=True))
+
+    def reload(self, force=False):
         if self.app.lab is None:
             return
         from ndnf_pipeline import environment
@@ -1322,7 +1332,7 @@ class EnvironmentTab(ttk.Frame):
                 self.sensor_listbox.insert("end", f"{row.sensor}  {row.room}: {row.description}")
                 if not previous or row.sensor in previous:
                     self.sensor_listbox.selection_set(i)
-            self.refresh()
+            self.refresh(force=force)
 
         self.app.run_bg(work, on_success, group="environment_reload")
 
@@ -2591,6 +2601,30 @@ class BehaviorGUI(tk.Tk):
         except queue.Empty:
             pass
         self.after(50, self._poll_bg_results)
+
+    def sync_metadata(self, kind, then):
+        """Download the metadata of this kind ('water_restriction' or 'environment') from Google Drive
+        and ingest it in the background, then call then() to reload the tab. Problems are shown, but
+        then() runs regardless, so the tab always shows what is in the database."""
+        if self.lab is None:
+            return
+        import datajoint as dj
+        self.status_var.set(f"Updating the {kind.replace('_', ' ')} data from Google Drive...")
+
+        def work():
+            from ndnf_pipeline.ingest.refresh_metadata import refresh
+            # the ingestion compares the sheet to the database, never to the query cache
+            with dj_connection.query_cache.bypass():
+                return refresh(kind, dj)
+
+        def on_success(problems):
+            self.status_var.set("Ready.")
+            then()
+            if problems:
+                messagebox.showwarning("Metadata update", "\n\n".join(problems[:10])
+                                       + (f"\n\n... and {len(problems) - 10} more" if len(problems) > 10 else ""))
+
+        self.run_bg(work, on_success, group=f"sync_{kind}")
 
     def run_plot(self, work_fn, panel, on_result=None):
         """Draw work_fn() into panel, building the figure on the background worker. A panel on a

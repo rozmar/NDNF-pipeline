@@ -38,6 +38,7 @@ This is a single-user tool, same as the Tkinter version: it drives one
 shared DataJoint connection, so don't point multiple browser tabs at
 different DataJoint configs at the same time.
 """
+import asyncio
 import queue
 import sys
 import threading
@@ -64,6 +65,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
 import offline_data
+
+NO_SUBJECT_LABEL = "Select a mouse..."
 
 
 class _Guard:
@@ -703,7 +706,6 @@ class WaterRestrictionTab(_SharedWRSelection):
         all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
         none_btn.on_click(lambda e: self._select([]))
         reload_btn = pn.widgets.Button(name="Reload data", width=180)
-        reload_btn.on_click(lambda e: self.reload(force=True))
 
         self.x_select = pn.widgets.RadioButtonGroup(options=["Date", "Days on WR"], value="Date", width=200)
         self.range_select = pn.widgets.Select(name="Time range", options=list(WR_RANGES), value="Last 30 days", width=140)
@@ -715,7 +717,7 @@ class WaterRestrictionTab(_SharedWRSelection):
                                               width=420)
         self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
         refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
-        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        self.app.sync_on_click((reload_btn, refresh_btn), "water_restriction", lambda: self.reload(force=True))
         for w in (self.mouse_select, self.x_select, self.range_select, self.after_cb, self.show_model_cb,
                   self.model_select):
             w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
@@ -751,9 +753,9 @@ class WaterRestrictionTab(_SharedWRSelection):
         except Exception as exc:   # the weight/water plots still work without the behavior panel
             self.behavior = None
             self.app.report_error(exc)
-        self.reload_mice()
+        self.reload_mice(force=force)
 
-    def reload_mice(self):
+    def reload_mice(self, force=False):
         if self.meas is None:
             return
         from ndnf_pipeline.utils.water_restriction_model import active_epochs
@@ -767,7 +769,7 @@ class WaterRestrictionTab(_SharedWRSelection):
         with self._guard:
             self.mouse_select.options = epochs
             self.mouse_select.value = wanted
-        self.refresh()
+        self.refresh(force=force)
 
     def _select(self, epochs):
         with self._guard:
@@ -833,7 +835,7 @@ class WaterStatusTab:
                                                    value=INSTITUTE_DEFAULT, width=120)
         self.institute_select.param.watch(lambda e: self.refresh(), "value")
         refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
-        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        self.app.sync_on_click((refresh_btn,), "water_restriction", lambda: self.refresh(force=True))
         self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
         self.summary = pn.pane.Markdown("")
         self.pane = make_plot_pane()
@@ -894,7 +896,7 @@ class WaterPlanTab(_SharedWRSelection):
         all_btn.on_click(lambda e: self._select(list(self.mouse_select.options)))
         none_btn.on_click(lambda e: self._select([]))
         refit_btn = pn.widgets.Button(name="Reload data", width=180)
-        refit_btn.on_click(lambda e: self.refit())
+        self.app.sync_on_click((refit_btn,), "water_restriction", self.refit)
 
         self.model_select = pn.widgets.Select(name="Model", options={v[0]: k for k, v in MODELS.items()},
                                               value="interval", width=420)
@@ -1077,7 +1079,6 @@ class EnvironmentTab:
         all_btn.on_click(lambda e: self._select(list(self.sensor_select.options.values())))
         none_btn.on_click(lambda e: self._select([]))
         reload_btn = pn.widgets.Button(name="Reload data", width=300)
-        reload_btn.on_click(lambda e: self.reload())
 
         self.range_select = pn.widgets.Select(name="Time range", options=list(ENV_RANGES), value="Last 7 days", width=140)
         self.avg_select = pn.widgets.Select(name="Averaging", options=list(ENV_AVERAGING), value="Hourly", width=110)
@@ -1085,7 +1086,7 @@ class EnvironmentTab:
         self.log_light_cb = pn.widgets.Checkbox(name="Log light axis", value=False)
         self.auto_refresh_cb = pn.widgets.Checkbox(name="Auto refresh", value=True)
         refresh_btn = pn.widgets.Button(name="Refresh", button_type="primary", width=90)
-        refresh_btn.on_click(lambda e: self.refresh(force=True))
+        self.app.sync_on_click((reload_btn, refresh_btn), "environment", lambda: self.reload(force=True))
         for w in (self.sensor_select, self.range_select, self.avg_select, self.band_cb, self.log_light_cb):
             w.param.watch(self._guard.wrap(lambda e: self.refresh()), "value")
 
@@ -1100,7 +1101,7 @@ class EnvironmentTab:
         if self.readings is None:
             self.reload()
 
-    def reload(self):
+    def reload(self, force=False):
         if self.app.lab is None:
             return
         from ndnf_pipeline import environment
@@ -1121,7 +1122,7 @@ class EnvironmentTab:
         with self._guard:
             self.sensor_select.options = options
             self.sensor_select.value = [v for v in options.values() if not previous or v in previous]
-        self.refresh()
+        self.refresh(force=force)
 
     def _select(self, sensors):
         with self._guard:
@@ -1664,7 +1665,7 @@ class DownloadDialog:
         self._sessions = []          # (session, session_date) per option, in option order
         self._poll = None
         self._copy_progress = queue.Queue()
-        self.subject_select = pn.widgets.Select(name="Subject", options=[], width=180)
+        self.subject_select = pn.widgets.Select(name="Subject", options={NO_SUBJECT_LABEL: ""}, value="", width=180)
         self.subject_select.param.watch(lambda e: self.load_sessions(), "value")
         self.session_select = pn.widgets.MultiSelect(name="Sessions (ctrl/shift-click for several)", options={},
                                                      size=12, width=460)
@@ -1690,7 +1691,7 @@ class DownloadDialog:
         if self.app.experiment is None:
             pn.state.notifications.warning("Connect to the database first.")
             return
-        self.subject_select.options = list(self.app.subject_select.options)
+        self.subject_select.options = dict(self.app.subject_select.options)
         self.subject_select.value = self.app.subject_select.value
         self.load_sessions()
         self.modal.show()
@@ -1843,7 +1844,7 @@ class BehaviorGUI:
 
         self._subject_guard = _Guard()
         self._session_guard = _Guard()
-        self.subject_select = pn.widgets.Select(name="Subject", options=[], width=160)
+        self.subject_select = pn.widgets.Select(name="Subject", options={NO_SUBJECT_LABEL: ""}, value="", width=160)
         self.session_select = pn.widgets.MultiSelect(name="Session(s) (ctrl/shift-click to compare several)",
                                                        options=[], size=8, width=280)
         self.subject_select.param.watch(self._subject_guard.wrap(lambda e: self.on_subject_selected()), "value")
@@ -1920,6 +1921,10 @@ class BehaviorGUI:
     def _on_tab_changed(self, event):
         if self._tabs[event.new] in (self.water_restriction_tab, self.water_plan_tab):
             self._tabs[event.new].apply_shared()
+        if not self.subject_select.value and self._tabs[event.new] in (
+                self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab, self.water_plan_tab):
+            # these don't need a mouse selected in the top bar: load them when first opened
+            self._tabs[event.new].on_subject_changed()
         if self._tabs[event.new] is self.environment_tab:
             self.environment_tab.on_shown()
         if self._tabs[event.new] is self.video_generation_tab:
@@ -2008,22 +2013,14 @@ class BehaviorGUI:
             self.report_error(exc)
             return
         with self._subject_guard:
-            self.subject_select.options = subject_ids
-            if subject_ids and self.subject_select.value not in subject_ids:
-                self.subject_select.value = self._most_recent_subject(subject_ids)
-        if subject_ids:
+            # nothing is loaded until the user picks a mouse (a session can be huge)
+            selected = self.subject_select.value if self.subject_select.value in subject_ids else ""
+            self.subject_select.options = {NO_SUBJECT_LABEL: "", **{s: s for s in subject_ids}}
+            self.subject_select.value = selected
+        if selected:
             self.on_subject_selected()
-
-    def _most_recent_subject(self, subject_ids):
-        """Subject with the most recent session, falling back to the first subject alphabetically."""
-        try:
-            subs, dates, times = self.experiment.Session().fetch('subject_id', 'session_date', 'session_time')
-        except Exception:
-            subs = []
-        if len(subs):
-            latest_idx = max(range(len(subs)), key=lambda i: (dates[i], times[i]))
-            return subs[latest_idx]
-        return subject_ids[0]
+        else:
+            self.populate_sessions()   # clears whatever was shown before
 
     def on_subject_selected(self):
         self.populate_sessions()
@@ -2131,6 +2128,40 @@ class BehaviorGUI:
         return subject_id, (sessions[0] if sessions else None)
 
     # --- plotting / error helpers ---
+    def sync_on_click(self, buttons, kind, then):
+        """Make these buttons download the metadata of this kind ('water_restriction' or 'environment')
+        from Google Drive and ingest it, then call then() to reload the tab. Problems are shown, but
+        then() runs regardless, so the tab always shows what is in the database."""
+        async def on_click(event):
+            if self.lab is None:
+                return
+            import datajoint as dj
+            from ndnf_pipeline.ingest.refresh_metadata import download, ingest
+            for button in buttons:
+                button.disabled = True
+            self.status.object = f"Updating the {kind.replace('_', ' ')} data from Google Drive..."
+            try:
+                # only the download runs on another thread (a slow one must not block the other
+                # users of the server); the database connection stays on this one
+                problems = await asyncio.to_thread(download, kind, dj.config)
+                # the ingestion compares the sheet to the database, never to the query cache
+                with dj_connection.query_cache.bypass():
+                    problems += ingest(kind, dj)
+                self.status.object = "Ready."
+                then()
+                for problem in problems[:10]:
+                    pn.state.notifications.warning(problem, duration=0)
+                if len(problems) > 10:
+                    pn.state.notifications.warning(f"... and {len(problems) - 10} more", duration=0)
+            except Exception as exc:
+                self.report_error(exc)
+            finally:
+                for button in buttons:
+                    button.disabled = False
+
+        for button in buttons:
+            button.on_click(on_click)
+
     def run_plot(self, work_fn, pane):
         self.status.object = "Plotting..."
         try:
