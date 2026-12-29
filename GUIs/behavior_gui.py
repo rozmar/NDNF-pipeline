@@ -30,6 +30,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
 import offline_data
+import problems
 
 SELECT_SETTLE_MS = 500   # a multi-select list refreshes once no click came for this long
 
@@ -1363,6 +1364,79 @@ class EnvironmentTab(ttk.Frame):
         self.app.run_plot(work, self.panel)
 
 
+class ProblemsTab(ttk.Frame):
+    """What went wrong while the GUI was open, and the logging errors in the metadata sheets. The tab's
+    title shows how many there are."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.log = problems.ProblemLog()
+        self.sheet_rows = []
+        self.log_tree = self._table("Since the GUI was started", problems.LOG_COLUMNS, 8,
+                                    "Clear", self.clear)
+        self.note_var = tk.StringVar(value="Not checked yet.")
+        self.sheet_tree = self._table("Errors in the metadata sheets - fix them in the Google Sheets",
+                                      problems.SHEET_COLUMNS, 18, "Download and check again",
+                                      lambda: self.check(download=True), self.note_var)
+
+    def _table(self, title, columns, height, button, command, note_var=None):
+        frame = ttk.LabelFrame(self, text=title)
+        frame.pack(fill="both", expand=True, padx=8, pady=6)
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", padx=4, pady=4)
+        ttk.Button(bar, text=button, command=command).pack(side="left")
+        if note_var is not None:
+            ttk.Label(bar, textvariable=note_var).pack(side="left", padx=(8, 0))
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=height)
+        widths = {"problem": 420 if len(columns) > 3 else 1000, "sheet": 220, "value": 170, "expected": 170, "row": 50}
+        for c in columns:
+            tree.heading(c, text=c)
+            tree.column(c, width=widths.get(c, 100), stretch=c == "problem", anchor="w")
+        tree.tag_configure("error", background="#f8d0d0", foreground="black")
+        tree.tag_configure("check", background="#fdeec4", foreground="black")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
+        return tree
+
+    def add(self, source, messages):
+        self.log.add(source, messages)
+        self._show()
+
+    def clear(self):
+        self.log.rows = []
+        self._show()
+
+    def _show(self):
+        for tree, rows, columns in ((self.log_tree, self.log.rows, problems.LOG_COLUMNS),
+                                    (self.sheet_tree, self.sheet_rows, problems.SHEET_COLUMNS)):
+            tree.delete(*tree.get_children())
+            for r in rows:
+                tree.insert("", "end", values=[r[c] for c in columns], tags=(r.get("severity", "error"),))
+        self.app.notebook.tab(self, text=problems.tab_title(self.log, self.sheet_rows))
+
+    def check(self, download=False):
+        """Check the sheets on a thread of its own; with download, get the current procedures sheet first."""
+        import datajoint as dj
+        self.note_var.set("Checking...")
+
+        def work():
+            failed = []
+            if download:
+                from ndnf_pipeline.ingest.refresh_metadata import download as download_sheets
+                failed = download_sheets("procedures", dj.config)
+            return failed, problems.check_sheets(dj.config, force=download)
+
+        def on_success(result):
+            failed, (self.sheet_rows, note) = result
+            self.note_var.set(note)
+            self.add("Google Drive", failed)
+
+        self.app.run_thread(work, on_success, group="check_sheets")
+
+
 class VideoGenerationTab(ttk.Frame):
     """Generate an annotated trial-range video for one block (or, via Block Detail's "All
     blocks" entry, a range spanning a block boundary), with an interactive crop tool.
@@ -2341,9 +2415,11 @@ class BehaviorGUI(tk.Tk):
         self.notebook.add(self.water_plan_tab, text="Water Plan")
         self.notebook.add(self.environment_tab, text="Environment")
         self.notebook.add(self.video_generation_tab, text="Generate Video")
+        self.problems_tab = ProblemsTab(self.notebook, self)
+        self.notebook.add(self.problems_tab, text="Problems")
         self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
                       self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
-                      self.water_plan_tab, self.environment_tab, self.video_generation_tab)
+                      self.water_plan_tab, self.environment_tab, self.video_generation_tab, self.problems_tab)
         # the video tab inherits its block/trial selection from Block Detail, which can change
         # without a session change (different block, different trial selection) — resync on
         # every tab switch so it's never showing a stale block/trial range
@@ -2400,6 +2476,7 @@ class BehaviorGUI(tk.Tk):
             self.experiment = experiment
             self.status_var.set(f"Connected as {conn_user}  |  config: {dj_config_path}")
             self.reload_subjects()
+            self.problems_tab.check()
 
         def on_error(exc):
             self.report_error(exc)
@@ -2560,6 +2637,24 @@ class BehaviorGUI(tk.Tk):
         self._bg_queue.put((request_id, group, fn))
         return request_id
 
+    def run_thread(self, fn, on_success, on_error=None, group=None):
+        """Like run_bg, but on a thread of its own: for slow things that don't use the database."""
+        with self._bg_lock:
+            self._bg_request_seq += 1
+            request_id = self._bg_request_seq
+            if group is not None:
+                self._bg_group_active[group] = request_id
+            self._bg_pending[request_id] = (on_success, on_error, group)
+
+        def run():
+            try:
+                result, status = fn(), "ok"
+            except Exception as exc:
+                result, status = exc, "error"
+            self._bg_results.put((request_id, status, result))
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _bg_worker(self):
         while True:
             request_id, group, fn = self._bg_queue.get()
@@ -2604,27 +2699,30 @@ class BehaviorGUI(tk.Tk):
 
     def sync_metadata(self, kind, then):
         """Download the metadata of this kind ('water_restriction' or 'environment') from Google Drive
-        and ingest it in the background, then call then() to reload the tab. Problems are shown, but
+        and ingest it in the background, then call then() to reload the tab. Problems go to the Problems tab, but
         then() runs regardless, so the tab always shows what is in the database."""
         if self.lab is None:
             return
         import datajoint as dj
         self.status_var.set(f"Updating the {kind.replace('_', ' ')} data from Google Drive...")
 
-        def work():
-            from ndnf_pipeline.ingest.refresh_metadata import refresh
-            # the ingestion compares the sheet to the database, never to the query cache
-            with dj_connection.query_cache.bypass():
-                return refresh(kind, dj)
+        from ndnf_pipeline.ingest.refresh_metadata import download, ingest
 
-        def on_success(problems):
+        def on_downloaded(failed):
+            def work():
+                # the ingestion compares the sheet to the database, never to the query cache
+                with dj_connection.query_cache.bypass():
+                    return failed + ingest(kind, dj)
+
+            self.run_bg(work, on_success, group=f"ingest_{kind}")
+
+        def on_success(failed):
             self.status_var.set("Ready.")
+            self.problems_tab.add("Metadata update", failed)
             then()
-            if problems:
-                messagebox.showwarning("Metadata update", "\n\n".join(problems[:10])
-                                       + (f"\n\n... and {len(problems) - 10} more" if len(problems) > 10 else ""))
 
-        self.run_bg(work, on_success, group=f"sync_{kind}")
+        # the download has its own thread, so that a slow one does not hold up the plots
+        self.run_thread(lambda: download(kind, dj.config), on_downloaded, group=f"sync_{kind}")
 
     def run_plot(self, work_fn, panel, on_result=None):
         """Draw work_fn() into panel, building the figure on the background worker. A panel on a
@@ -2675,6 +2773,7 @@ class BehaviorGUI(tk.Tk):
         # flight - exc.__traceback__ is preserved on the exception object itself regardless of
         # which thread/context it's reported from, so use that instead.
         traceback.print_exception(exc)
+        self.problems_tab.add("GUI", [f"{type(exc).__name__}: {exc}"])
         messagebox.showerror("Error", str(exc))
 
 

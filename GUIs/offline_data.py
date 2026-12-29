@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 import dj_connection
+from ndnf_pipeline.utils.timeouts import reachable
 
 MANIFEST_NAME = "downloads.json"
 COPY_CHUNK_BYTES = 8 * 1024 ** 2
@@ -73,7 +74,7 @@ def _read_procedures_csv():
     import datajoint as dj
     import pandas as pd
     metadata_path = dj.config.get("path.metadata")
-    if not metadata_path:
+    if not reachable(metadata_path):   # also if a disconnected share doesn't answer
         return None
     path = Path(metadata_path) / PROCEDURES_LOG_CSV
     try:

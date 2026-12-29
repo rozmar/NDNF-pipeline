@@ -65,6 +65,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import dj_connection
 import offline_data
+import problems
 
 NO_SUBJECT_LABEL = "Select a mouse..."
 
@@ -1148,6 +1149,76 @@ class EnvironmentTab:
 
 
 # ---------------------------------------------------------------------------
+# problems tab
+# ---------------------------------------------------------------------------
+
+def _problem_table(rows, columns):
+    """Rows as a styled table: certain errors red, suspicious values yellow."""
+    if not rows:
+        return None
+    colors = {"error": "#f8d0d0", "check": "#fdeec4"}
+    table = pd.DataFrame(rows, columns=columns)
+    return table.style.hide(axis="index").apply(
+        lambda r: [f"background-color: {colors[r.get('severity', 'error')]}; color: black; text-align: left"] * len(r),
+        axis=1)
+
+
+class ProblemsTab:
+    """What went wrong while the GUI was open, and the logging errors in the metadata sheets. The tab's
+    title shows how many there are."""
+
+    title = "Problems"
+
+    def __init__(self, app):
+        self.app = app
+        self.log = problems.ProblemLog()
+        self.sheet_rows = []
+        self.log_pane = pn.pane.DataFrame(None, sizing_mode="stretch_width")
+        self.sheet_pane = pn.pane.DataFrame(None, sizing_mode="stretch_width")
+        self.note = pn.pane.Markdown("Not checked yet.")
+        clear_btn = pn.widgets.Button(name="Clear", width=90)
+        clear_btn.on_click(lambda e: self.clear())
+        self.check_btn = pn.widgets.Button(name="Download and check again", button_type="primary", width=200)
+
+        async def on_check(event):
+            await self.check(download=True)
+
+        self.check_btn.on_click(on_check)
+        self.panel = pn.Column(
+            pn.Row(pn.pane.Markdown("### Since this page was opened"), clear_btn), self.log_pane,
+            pn.pane.Markdown("### Errors in the metadata sheets - fix them in the Google Sheets"),
+            pn.Row(self.check_btn, self.note), self.sheet_pane)
+
+    def add(self, source, messages):
+        self.log.add(source, messages)
+        self._show()
+
+    def clear(self):
+        self.log.rows = []
+        self._show()
+
+    def _show(self):
+        self.log_pane.object = _problem_table(self.log.rows, problems.LOG_COLUMNS)
+        self.sheet_pane.object = _problem_table(self.sheet_rows, problems.SHEET_COLUMNS)
+        self.app.set_tab_title(self, problems.tab_title(self.log, self.sheet_rows))
+
+    async def check(self, download=False):
+        """Check the sheets on another thread; with download, get the current procedures sheet first."""
+        import datajoint as dj
+        from ndnf_pipeline.ingest.refresh_metadata import download as download_sheets
+        self.check_btn.disabled = True
+        self.note.object = "Checking..."
+        try:
+            failed = await asyncio.to_thread(download_sheets, "procedures", dj.config) if download else []
+            self.sheet_rows, self.note.object = await asyncio.to_thread(problems.check_sheets, dj.config, download)
+            self.add("Google Drive", failed)
+        except Exception as exc:
+            self.app.report_error(exc)
+        finally:
+            self.check_btn.disabled = False
+
+
+# ---------------------------------------------------------------------------
 # video generation tab
 # ---------------------------------------------------------------------------
 
@@ -1895,9 +1966,10 @@ class BehaviorGUI:
         self.water_plan_tab = WaterPlanTab(self)
         self.environment_tab = EnvironmentTab(self)
         self.video_generation_tab = VideoGenerationTab(self)
+        self.problems_tab = ProblemsTab(self)
         self._tabs = (self.session_overview_tab, self.block_detail_tab, self.subject_trend_tab,
                       self.trials_per_mouse_tab, self.water_restriction_tab, self.water_status_tab,
-                      self.water_plan_tab, self.environment_tab, self.video_generation_tab)
+                      self.water_plan_tab, self.environment_tab, self.video_generation_tab, self.problems_tab)
 
         self.tabs_widget = pn.Tabs(*[(t.title, t.panel) for t in self._tabs], dynamic=False)
         # the video tab inherits its block/trial selection from Block Detail, which can change
@@ -1929,6 +2001,12 @@ class BehaviorGUI:
             self.environment_tab.on_shown()
         if self._tabs[event.new] is self.video_generation_tab:
             self.video_generation_tab.sync_from_block_detail()
+
+    def set_tab_title(self, tab, title):
+        i = self._tabs.index(tab)
+        if self.tabs_widget._names[i] != title:
+            # a new wrapper each time: Panel keeps the old title if the contents are the same object
+            self.tabs_widget[i] = (title, pn.Column(tab.panel))
 
     def _on_shared_force_controls_changed(self):
         self.session_overview_tab.refresh()
@@ -2000,6 +2078,7 @@ class BehaviorGUI:
         offline_data.register_saved_download_dirs()
         self.status.object = f"Connected as {conn.get_user()}  |  config: {dj_config_path}"
         self.reload_subjects()
+        pn.state.execute(self.problems_tab.check)   # in the background
 
     # --- subject / session population ---
     def reload_subjects(self, force=False):
@@ -2130,7 +2209,7 @@ class BehaviorGUI:
     # --- plotting / error helpers ---
     def sync_on_click(self, buttons, kind, then):
         """Make these buttons download the metadata of this kind ('water_restriction' or 'environment')
-        from Google Drive and ingest it, then call then() to reload the tab. Problems are shown, but
+        from Google Drive and ingest it, then call then() to reload the tab. Problems go to the Problems tab, but
         then() runs regardless, so the tab always shows what is in the database."""
         async def on_click(event):
             if self.lab is None:
@@ -2143,16 +2222,16 @@ class BehaviorGUI:
             try:
                 # only the download runs on another thread (a slow one must not block the other
                 # users of the server); the database connection stays on this one
-                problems = await asyncio.to_thread(download, kind, dj.config)
+                failed = await asyncio.to_thread(download, kind, dj.config)
                 # the ingestion compares the sheet to the database, never to the query cache
                 with dj_connection.query_cache.bypass():
-                    problems += ingest(kind, dj)
+                    failed += ingest(kind, dj)
                 self.status.object = "Ready."
                 then()
-                for problem in problems[:10]:
-                    pn.state.notifications.warning(problem, duration=0)
-                if len(problems) > 10:
-                    pn.state.notifications.warning(f"... and {len(problems) - 10} more", duration=0)
+                if failed:
+                    self.problems_tab.add("Metadata update", failed)
+                    pn.state.notifications.warning(failed[0] if len(failed) == 1 else
+                                                   f"{len(failed)} problems, see the Problems tab", duration=8000)
             except Exception as exc:
                 self.report_error(exc)
             finally:
@@ -2177,6 +2256,7 @@ class BehaviorGUI:
         # print_exc() would print nothing useful for errors reported outside an except block
         # (e.g. from the render queue); the traceback travels on the exception object itself
         traceback.print_exception(exc)
+        self.problems_tab.add("GUI", [f"{type(exc).__name__}: {exc}"])
         pn.state.notifications.error(str(exc), duration=0)
 
 
