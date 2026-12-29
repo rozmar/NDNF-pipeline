@@ -18,13 +18,14 @@ from ndnf_pipeline.ingest.ingest_metadata import ingest_metadata
 from ndnf_pipeline.ingest.ingest_behavior import ingest_behavior_sessions
 from ndnf_pipeline.ingest.ingest_videography import ingest_videography
 from ndnf_pipeline import behavior_analysis,videography
+from ndnf_pipeline.utils.parallel import populate  # with "populate.processes" (DataJoint config file) processes
 #%%
 ingest_metadata(dj, ogr_answers)
 ingest_behavior_sessions(dj)
 ingest_videography(dj)  # thermal cameras, TrialVideo, pose tracking (whatever is predicted so far)
 #%%
-behavior_analysis.BlockStatistics.populate(display_progress=True, suppress_errors=True)
-behavior_analysis.TrialSaturationTimes.populate(display_progress=True, suppress_errors=True)
-behavior_analysis.TrialTouchTimes.populate(display_progress=True, suppress_errors=True)
-behavior_analysis.TrialTiming.populate(display_progress=True, suppress_errors=True)
-behavior_analysis.BlockTiming.populate(display_progress=True, suppress_errors=True)
+populate(behavior_analysis.BlockStatistics)
+populate(behavior_analysis.TrialSaturationTimes)
+populate(behavior_analysis.TrialTouchTimes)
+populate(behavior_analysis.TrialTiming)
+populate(behavior_analysis.BlockTiming)
