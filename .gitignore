@@ -43,3 +43,6 @@ local_config.json.tmp
 
 # reports of the errors in the metadata sheets (ndnf_pipeline/utils/metadata_check.py)
 metadata_check/
+
+# log of the web GUI server
+GUIs/behavior_gui_web.log

@@ -141,6 +141,39 @@ update_metadata(
 )
 ```
 
+### Running the web GUI
+
+`GUIs/run_web_server.sh` serves the behavior GUI (`GUIs/behavior_gui_web.py`) on port 5006 at `/behavior_gui_web`.
+To keep it running after the terminal closes, and restart it automatically after a crash, run this once from the
+repository root:
+
+```bash
+setsid nohup bash -c 'while true; do GUIs/run_web_server.sh 5006; echo "server exited, restarting in 5s"; sleep 5; done' >> GUIs/behavior_gui_web.log 2>&1 < /dev/null &
+```
+
+Check it:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' localhost:5006/behavior_gui_web   # 200 = running
+tail -f GUIs/behavior_gui_web.log
+```
+
+Restart it after code changes (the loop starts it again within about 5 seconds):
+
+```bash
+pkill -f -- '--port 5006'
+```
+
+Stop it (the loop first, otherwise it restarts the server):
+
+```bash
+pkill -f 'while true; do GUIs/run_web_server.sh'
+pkill -f -- '--port 5006'
+```
+
+The server does not come back after a container restart; run the start command again. There is no login: anyone who
+can reach port 5006 can use the GUI with the configured database account.
+
 ## Acknowledgments
 
 Built with [DataJoint](https://datajoint.com/) for Python.
