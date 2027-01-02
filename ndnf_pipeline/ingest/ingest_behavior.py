@@ -1301,3 +1301,42 @@ def _apply_feedback_type_changes(dj, results, dry_run):
                 (experiment.SessionStructure & session_key).delete_quick()
                 experiment.SessionStructure.populate(session_key)
     return n_updated, n_sessions
+
+
+def populate_behavior_analysis(tables=None, exclude=(), processes=None, reserve_jobs=False):
+    """Populate every auto-populated table of behavior_analysis (dj.Computed and dj.Imported),
+    upstream tables first, each with ndnf_pipeline.utils.parallel.populate: as many processes as
+    "populate.processes" in the DataJoint config file (Linux only; one process elsewhere).
+
+    tables: class names to populate (default: all of them); exclude: class names to skip.
+    processes: overrides the machine setting. reserve_jobs: use the jobs table, so that several
+    machines can populate at the same time.
+    A table's errors do not stop the others; its failed keys stay unpopulated (and tables that
+    depend on them have nothing to do for those keys). Returns {class name: populate result}.
+
+        from ndnf_pipeline.ingest.ingest_behavior import populate_behavior_analysis
+        populate_behavior_analysis()                                   # everything
+        populate_behavior_analysis(tables=['BlockResponse', 'BlockEvents'])
+    """
+    import datajoint as dj
+    from .. import behavior_analysis
+    from ..utils.parallel import populate
+
+    found = {name: cls for name, cls in vars(behavior_analysis).items()
+             if isinstance(cls, type) and issubclass(cls, (dj.Computed, dj.Imported))
+             and cls.__module__ == behavior_analysis.__name__}
+    unknown = set(tables or ()) | set(exclude)
+    unknown -= set(found)
+    if unknown:
+        raise ValueError('not auto-populated tables of behavior_analysis: {}'.format(sorted(unknown)))
+    chosen = [name for name in found if (tables is None or name in tables) and name not in exclude]
+
+    connection = behavior_analysis.schema.connection
+    connection.dependencies.load()
+    order = {t: i for i, t in enumerate(connection.dependencies.topo_sort())}
+    chosen.sort(key=lambda name: order[found[name]().full_table_name])
+
+    results = {}
+    for name in chosen:
+        results[name] = populate(found[name], processes=processes, reserve_jobs=reserve_jobs)
+    return results
