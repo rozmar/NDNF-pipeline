@@ -625,6 +625,204 @@ class BlockStatisticsTouch(dj.Computed):
 
 
 @schema
+class BlockResponse(dj.Computed):
+    definition = """
+    # Outcome and response time of every trial of a block, and attempt times: a run of timeouts is
+    # folded into the next crossing (only response-window time, go -> crossing / timeout, is summed;
+    # inter-trial intervals and quiescence are not). Attempts never continue into the next block.
+    # NOTE: assumes the ingest writes 'threshold crossing' only for real crossings and a 'timeout'
+    # event when the response window ends without one (GitHub issue: "Ingest: log threshold crossing
+    # only for real crossings"). Until then, timeouts are ingested as crossings at the response-window
+    # length and show up here as slow crossed trials.
+    -> experiment.Block
+    ---
+    n_trials: smallint
+    n_crossed: smallint
+    n_timeout: smallint
+    n_no_outcome: smallint
+    n_attempts: smallint          # completed attempts (crossed trials)
+    """
+
+    class Trial(dj.Part):
+        definition = """
+        -> master
+        -> experiment.BehaviorTrial
+        ---
+        outcome: enum('crossed', 'timeout', 'no outcome')  # 'no outcome': no go, or neither event
+        rewarded: bool
+        go_time = null: float            # (s) from session start
+        response_time = null: float      # (s) go -> threshold crossing or timeout
+        attempt_time = null: float       # (s) summed response time of the attempt that ends on this trial
+        attempt_first_trial = null: int  # first trial of that attempt
+        attempt_start_time = null: float # (s) from session start, go of its first trial
+        n_timeouts_before = null: smallint  # timeouts of the attempt before this trial
+        attempt_censored = null: bool    # the attempt did not end with a crossing (block ended, or a trial
+                                         # without outcome cut it): attempt_time is a lower bound
+        """
+
+    def make(self, key):
+        from ndnf_pipeline.utils.block_events import trial_attempts
+
+        trials = (experiment.BehaviorTrial * experiment.SessionTrial & key).fetch(
+            'trial', 'trial_start_time', as_dict=True, order_by='trial')
+        events = (experiment.TrialEvent * experiment.BehaviorTrial & key
+                  & 'trial_event_type in ("go", "threshold crossing", "timeout", "reward")').fetch(
+            'trial', 'trial_event_type', 'trial_event_time', as_dict=True)
+        rows = [{**key, **r} for r in trial_attempts(trials, events)]
+        outcomes = [r['outcome'] for r in rows]
+        self.insert1({**key, 'n_trials': len(rows),
+                      'n_crossed': outcomes.count('crossed'),
+                      'n_timeout': outcomes.count('timeout'),
+                      'n_no_outcome': outcomes.count('no outcome'),
+                      'n_attempts': outcomes.count('crossed')})
+        self.Trial.insert(rows)
+
+
+@schema
+class BlockEventParams(dj.Lookup):
+    definition = """
+    # Settings of the within-block event detection (ndnf_pipeline.utils.block_events)
+    block_event_paramset: tinyint
+    ---
+    min_attempts: smallint     # completed attempts needed to test a block
+    max_components: tinyint    # most exponentials + spikes per block
+    alpha: float               # significance of each added component (vs Gaussian noise, whole search)
+    min_effect_sd: float       # smallest change kept, in noise SDs
+    n_null: smallint           # Gaussian noise series per significance test
+    n_boot: smallint           # bootstrap resamples for redetection rate and intervals
+    n_tau: tinyint             # time constants tried, log-spaced from 0.2 to 2 x block length (attempts)
+    boot_chunk: tinyint        # attempts per resampled residual chunk
+    description: varchar(255)
+    """
+    contents = [
+        (0, 8, 6, 0.05, 1.0, 500, 100, 16, 3, 'log10 attempt time; defaults'),
+    ]
+
+
+@schema
+class BlockEvents(dj.Computed):
+    definition = """
+    # Within-block performance events on log10 attempt time (BlockResponse; higher = slower = worse):
+    # exponential changes (sudden or slow, anywhere in the block) and single-attempt spikes.
+    # A deviant first or last attempt counts as a change at the block edge, not as a spike.
+    # Censored attempts (block ended on timeouts, cut by a trial without outcome) are left out.
+    -> BlockResponse
+    -> BlockEventParams
+    ---
+    n_attempts: smallint          # attempts in the series
+    testable: bool                # n_attempts >= min_attempts
+    noise_sd = null: float        # (log10 s) from successive differences
+    lag1_autocorr = null: float   # of the residuals after the fit (high: slow fluctuations remain)
+    r_squared = null: float       # of the fitted model
+    p_any = null: float           # p of the best first move: is there any event at all
+    n_events: tinyint
+    """
+
+    class Event(dj.Part):
+        definition = """
+        -> master
+        event_idx: tinyint              # by onset
+        ---
+        event_type: enum('exponential', 'spike')
+        direction: enum('improve', 'worsen')
+        shape: enum('step', 'gradual', 'drift', 'ambiguous', 'single')
+                                        # step / gradual: BIC of the best step vs the exponential (> 2 apart);
+                                        # drift: gradual and not 90% complete by the block end
+        context: enum('start', 'interior', 'end')  # start: onset at attempt 0 or 1; end: last attempt
+        onset_attempt: smallint         # index in the attempt series (0 = first)
+        onset_trial: int                # trial that completes the onset attempt
+        onset_frac: float               # onset_attempt / (n_attempts - 1)
+        onset_time: float               # (s) from block start to the go of the onset attempt
+        rewards_before: smallint        # rewarded trials in the block before the onset attempt
+        tau = null: float               # (attempts) time constant; null for a spike
+        t90 = null: float               # (attempts) tau * ln 10: attempts to 90% of the change
+        level_before: float             # (log10 s) model at the onset without this event
+        level_after: float              # level_before + change
+        amplitude: float                # (log10 s) fitted coefficient (asymptotic change for an exponential)
+        change: float                   # (log10 s) change reached within the block; < 0: faster
+        fold_change: float              # 10 ** change
+        effect_z: float                 # change / noise_sd
+        p_value: float                  # of the step that added it, vs Gaussian noise (whole search)
+        dbic_step = null: float         # BIC(best step instead) - BIC(model)
+        redetect_rate: float            # fraction of bootstrap resamples that find it again
+        onset_ci_lo = null: float       # 95% bootstrap interval (attempts)
+        onset_ci_hi = null: float
+        tau_ci_lo = null: float
+        tau_ci_hi = null: float
+        change_ci_lo = null: float
+        change_ci_hi = null: float
+        paired_with = null: tinyint     # event_idx of the opposite change that follows or precedes it
+        """
+
+    class Fit(dj.Part):
+        definition = """
+        # the attempt series and the fitted timecourse
+        -> master
+        -> BlockResponse.Trial
+        ---
+        attempt_idx: smallint
+        value: float                    # log10 attempt time (s)
+        fitted: float
+        """
+
+    def make(self, key):
+        import zlib
+        from ndnf_pipeline.utils.block_events import detect_events
+
+        par = (BlockEventParams & key).fetch1()
+        att = (BlockResponse.Trial & key & 'attempt_censored = 0' & 'attempt_time > 0').fetch(
+            'trial', 'attempt_time', 'attempt_first_trial', 'attempt_start_time', as_dict=True, order_by='trial')
+        n = len(att)
+        master = {**key, 'n_attempts': n, 'testable': n >= par['min_attempts'], 'n_events': 0}
+        if not master['testable']:
+            self.insert1(master)
+            return
+
+        y = np.log10([a['attempt_time'] for a in att])
+        seed = zlib.crc32('{subject_id}/{session}/{block}'.format(**key).encode())
+        res = detect_events(y, max_components=par['max_components'], alpha=par['alpha'],
+                            n_null=par['n_null'], n_boot=par['n_boot'], n_tau=par['n_tau'],
+                            min_effect_sd=par['min_effect_sd'], boot_chunk=par['boot_chunk'], seed=seed)
+
+        block_start = float((experiment.Block & key).fetch1('block_start_time'))
+        rew_trials, rewarded = (BlockResponse.Trial & key).fetch('trial', 'rewarded')
+        sigma = res['noise_sd']
+
+        def nan_none(v):
+            return None if v is None or not np.isfinite(v) else float(v)
+
+        events = []
+        for i, e in enumerate(res['events']):
+            a = att[e['onset']]
+            events.append({
+                **key, 'event_idx': i,
+                'event_type': e['kind'],
+                'direction': 'improve' if e['change'] < 0 else 'worsen',
+                'shape': e['shape'], 'context': e['context'],
+                'onset_attempt': e['onset'], 'onset_trial': int(a['trial']),
+                'onset_frac': e['onset'] / (n - 1),
+                'onset_time': float(a['attempt_start_time']) - block_start,
+                'rewards_before': int(rewarded[rew_trials < a['attempt_first_trial']].sum()),
+                'tau': e['tau'], 't90': None if e['tau'] is None else e['tau'] * np.log(10),
+                'level_before': e['level_before'], 'level_after': e['level_before'] + e['change'],
+                'amplitude': e['amplitude'], 'change': e['change'], 'fold_change': 10 ** e['change'],
+                'effect_z': e['change'] / sigma,
+                'p_value': e['p_value'], 'dbic_step': nan_none(e['dbic_step']),
+                'redetect_rate': e['redetect_rate'],
+                'onset_ci_lo': nan_none(e['onset_ci'][0]), 'onset_ci_hi': nan_none(e['onset_ci'][1]),
+                'tau_ci_lo': nan_none(e['tau_ci'][0]), 'tau_ci_hi': nan_none(e['tau_ci'][1]),
+                'change_ci_lo': nan_none(e['change_ci'][0]), 'change_ci_hi': nan_none(e['change_ci'][1]),
+                'paired_with': e['paired_with'],
+            })
+        master.update(noise_sd=res['noise_sd'], lag1_autocorr=nan_none(res['lag1_autocorr']),
+                      r_squared=res['r_squared'], p_any=nan_none(res['p_any']), n_events=len(events))
+        self.insert1(master)
+        self.Event.insert(events)
+        self.Fit.insert([{**key, 'trial': int(a['trial']), 'attempt_idx': i, 'value': float(v), 'fitted': float(f)}
+                         for i, (a, v, f) in enumerate(zip(att, y, res['fitted']))])
+
+
+@schema
 class WaterModelFit(dj.Manual):
     definition = """
     # A fitted water-restriction weight model (ndnf_pipeline.utils.water_restriction_model).

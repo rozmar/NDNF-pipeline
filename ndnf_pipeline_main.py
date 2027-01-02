@@ -15,7 +15,7 @@ from ndnf_pipeline.utils.metadata_check import run_check
 ogr_answers = run_check(dj.config)
 #%% 3: ingest metadata, behavior sessions
 from ndnf_pipeline.ingest.ingest_metadata import ingest_metadata
-from ndnf_pipeline.ingest.ingest_behavior import ingest_behavior_sessions
+from ndnf_pipeline.ingest.ingest_behavior import ingest_behavior_sessions, populate_behavior_analysis
 from ndnf_pipeline.ingest.ingest_videography import ingest_videography
 from ndnf_pipeline import behavior_analysis,videography
 from ndnf_pipeline.utils.parallel import populate  # with "populate.processes" (DataJoint config file) processes
@@ -24,8 +24,6 @@ ingest_metadata(dj, ogr_answers)
 ingest_behavior_sessions(dj)
 ingest_videography(dj)  # thermal cameras, TrialVideo, pose tracking (whatever is predicted so far)
 #%%
-populate(behavior_analysis.BlockStatistics)
-populate(behavior_analysis.TrialSaturationTimes)
-populate(behavior_analysis.TrialTouchTimes)
-populate(behavior_analysis.TrialTiming)
-populate(behavior_analysis.BlockTiming)
+# every behavior_analysis table, upstream first; TrialSubmovements and BlockStatisticsTouch are
+# populated by hand for now (see tools/lightning_pose_export.py)
+populate_behavior_analysis()#exclude=('TrialSubmovements', 'BlockStatisticsTouch'))
